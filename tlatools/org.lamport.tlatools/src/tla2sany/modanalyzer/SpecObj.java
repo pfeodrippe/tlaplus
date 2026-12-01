@@ -14,18 +14,21 @@ import java.util.Set;
 
 import pcal.Validator;
 import pcal.Validator.ValidationResult;
-import tla2sany.output.LogLevel;
+import tla2sany.drivers.SemanticException;
 import tla2sany.output.SanyOutput;
+import tla2sany.parser.ParseException;
 import tla2sany.semantic.AbortException;
 import tla2sany.semantic.ErrorCode;
 import tla2sany.semantic.Errors;
 import tla2sany.semantic.ExprNode;
 import tla2sany.semantic.ExternalModuleTable;
 import tla2sany.semantic.ModuleNode;
+import tla2sany.semantic.OpDefNode;
 import tla2sany.st.Location;
 import tla2sany.st.TreeNode;
 import tla2sany.utilities.Vector;
 import tlc2.tool.Action;
+import tlc2.tool.Defns;
 import tlc2.tool.impl.SpecProcessor;
 import util.FileUtil;
 import util.FilenameToStream;
@@ -274,12 +277,22 @@ public class SpecObj
                 * produces this error.  Hopefully, we can use this to attach a     *
                 * location to the error message.                                   *
                 *******************************************************************/
-                throw errors.addError(
-                    ErrorCode.MODULE_FILE_CANNOT_BE_FOUND,
-                    Location.nullLoc,
-                    "Cannot find source file for module " + name +
-                    ((nextExtenderOrInstancerModule == null) ? "" : " imported in module " + nextExtenderOrInstancerModule.getName()) + "."
-                );
+                if (nextExtenderOrInstancerModule == null) {
+                  throw errors.addMessage(
+                      ErrorCode.MODULE_FILE_CANNOT_BE_FOUND,
+                      Location.nullLoc,
+                      "Cannot find source file for module %s",
+                      name
+                  );
+                } else {
+                  throw errors.addMessage(
+                      ErrorCode.MODULE_FILE_CANNOT_BE_FOUND,
+                      Location.moduleLocation(nextExtenderOrInstancerModule.getName()),
+                      "Cannot find source file for module %s imported in module %s.",
+                      name,
+                      nextExtenderOrInstancerModule.getName()
+                  );
+                }
             }
         }
 
@@ -376,11 +389,11 @@ public class SpecObj
             if (referencee == parseUnit)
             {
                 // Circularity detected
-                throw errors.addError(
+                throw errors.addMessage(
                     ErrorCode.MODULE_DEPENDENCIES_ARE_CIRCULAR,
                     Location.nullLoc,
-                    "Circular dependency among .tla files; dependency cycle is:\n\n  "
-                    + pathToString(circularPath)
+                    "Circular dependency among .tla files; dependency cycle is:\n\n  %s",
+                    pathToString(circularPath)
                 );
             } else
             {
@@ -870,6 +883,7 @@ public class SpecObj
 
     /**
      * This invokes {@code loadSpec(rootExternalModuleName, errors, false);}
+     * @return Ignore; always returns true (may be pre-empted by thrown exception).
      */
     public boolean loadSpec(final String rootExternalModuleName, final Errors errors, SanyOutput out) throws AbortException {
     	return loadSpec(rootExternalModuleName, errors, false, out);
@@ -884,6 +898,7 @@ public class SpecObj
 	 *                           PlusCal and its accompanied TLA translation block,
 	 *                           followed by a validation of them if they exist
 	 * @see Validator
+	 * @return Ignore; always returns true (may be pre-empted by thrown exception).
 	 */
 	public boolean loadSpec(final String rootExternalModuleName, final Errors errors, final boolean validateParseUnits, SanyOutput out)
 			throws AbortException {
@@ -894,7 +909,7 @@ public class SpecObj
         rootParseUnit = findOrCreateParsedUnit(rootExternalModuleName, errors, true /* first call */, out);
         rootModule = rootParseUnit.getRootModule();
         if (validateParseUnits) {
-        	validateParseUnit(rootParseUnit, out);
+        	validateParseUnit(rootParseUnit, errors);
         }
 
         // Retrieve and parse all module extentions: As long as there is
@@ -935,7 +950,7 @@ public class SpecObj
             if (extentionFound)
             {
                 if (validateParseUnits) {
-                	validateParseUnit(nextExtentionOrInstantiationParseUnit, out);
+                	validateParseUnit(nextExtentionOrInstantiationParseUnit, errors);
                 }
 
                 extenderOrInstancerParseUnit.addExtendee(nextExtentionOrInstantiationParseUnit);
@@ -973,12 +988,10 @@ public class SpecObj
         // semanticAnalysisVector; this vector determines the order in
         // which semantic analysis is done on parseUnits
         calculateDependencies(rootParseUnit);
-
         return true;
-        // loadUnresolvedRelatives(moduleRelationshipsSpec, rootModule, errors);
     }
 	
-	private void validateParseUnit(final ParseUnit parseUnit, SanyOutput out) {
+	private void validateParseUnit(final ParseUnit parseUnit, Errors errors) {
     	final File f = parseUnit.getNis().sourceFile();
     	
     	try (final FileInputStream fis = new FileInputStream(f)) {
@@ -991,10 +1004,11 @@ public class SpecObj
     	       modify the translation.
     	       TLC called: By default, a warning should be raised.  It should be considered
     	          the same as Case 2. */
-    		    out.log(
-    		        LogLevel.WARNING,
-    		        "!! WARNING: Both the PlusCal algorithm and its TLA+ translation in "
-    		        + "module %s filename have changed since the last translation.",
+    		    errors.addMessage(
+    		        ErrorCode.PLUSCAL_ALGORITHM_AND_TRANSLATION_CHANGED_SINCE_LAST_TRANSLATION,
+    		        Location.moduleLocation(parseUnit.getName()),
+    		        "Both the PlusCal algorithm and its TLA+ translation in module %s have "
+    		            + "changed since the last translation.",
     		        parseUnit.getName()
     		    );
     		} else if (results.contains(ValidationResult.TLA_DIVERGENCE_EXISTS)) {
@@ -1008,10 +1022,10 @@ public class SpecObj
      	          TLC but raise a transient window with a warning that is easily ignored.  
      	          For case (2), it should be possible to put something in a translation 
      	          comment to disable the warning. */
-    		    out.log(
-    		        LogLevel.WARNING,
-    		        "!! WARNING: The TLA+ translation in module %s has changed "
-    		        + "since its last translation.",
+    		    errors.addMessage(
+    		        ErrorCode.PLUSCAL_TRANSLATION_CHANGED_SINCE_LAST_TRANSLATION,
+    		        Location.moduleLocation(parseUnit.getName()),
+    		        "The TLA+ translation in module %s has changed since its last translation.",
     		        parseUnit.getName()
     		    );
     		} else if (results.contains(ValidationResult.PCAL_DIVERGENCE_EXISTS)) {
@@ -1020,25 +1034,28 @@ public class SpecObj
      	         for not generating the warning.  So, it doesn't matter if its inconvenient
      	         to turn off the warning, but turning it off should affect only the current
      	         spec; and it should be easy to turn back on. */
-    		    out.log(
-    		        LogLevel.WARNING,
-    		        "!! WARNING: The PlusCal algorithm in module %s has changed "
-    		        + "since its last translation.",
+    		    errors.addMessage(
+    		        ErrorCode.PLUSCAL_ALGORITHM_CHANGED_SINCE_LAST_TRANSLATION,
+    		        Location.moduleLocation(parseUnit.getName()),
+    		        "The PlusCal algorithm in module %s has changed since its last translation.",
     		        parseUnit.getName()
     		    );
     		} else if (results.contains(ValidationResult.ERROR_ENCOUNTERED)) {
-    		    out.log(
-    		        LogLevel.ERROR,
-    		        "A unexpected problem was encountered attempting to validate the specification for %s",
+    		    errors.addMessage(
+    		        ErrorCode.INTERNAL_ERROR,
+    		        Location.moduleLocation(parseUnit.getName()),
+					"An unexpected problem was encountered attempting to validate the "
+    		            + "specification for %s",
     		        parseUnit.getName()
     		    );
     		}
     	} catch (final IOException e) {
-    	    out.log(
-    	        LogLevel.ERROR,
+    	    errors.addMessage(
+    	        ErrorCode.INTERNAL_ERROR,
+    	        Location.moduleLocation(parseUnit.getName()),
     	        "Encountered an exception while attempt to validate %s - %s",
     	        f.getAbsolutePath(),
-    	        e.getMessage()
+				String.valueOf(e.getMessage())
     	    );
     	}
 	}
@@ -1056,13 +1073,32 @@ public class SpecObj
 		return this.parseUnitContext.get(this.getName());
 	}
 
-	public List<ExprNode> getPostConditionSpecs() {
+	public List<Action> getPostConditionSpecs() {
 		// overridden by sub-classes.
 		return new ArrayList<>();
 	}
 
-	public List<Action> getInvariants(SpecProcessor specProcessor) {
+	public List<Action> getInvariants(SpecProcessor specProcessor) throws ParseException, SemanticException, AbortException {
 		// overridden by sub-classes.
 		return new ArrayList<>();
+	}
+
+	public List<OpDefNode> getConstraints() {
+		// overridden by sub-classes.
+		return new ArrayList<>();
+	}
+
+	public List<OpDefNode> getActionConstraints() {
+		// overridden by sub-classes.
+		return new ArrayList<>();
+	}
+
+	public OpDefNode getView() {
+		// overridden by sub-classes.
+		return null;
+	}
+
+	public void processConstantDefns(final Defns defns) {
+		// overridden by sub-classes.
 	}
 }

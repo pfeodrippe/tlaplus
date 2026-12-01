@@ -79,11 +79,6 @@ public class ExecutionStatisticsCollector {
 	public ExecutionStatisticsCollector() {
 		this(PATH, HOSTNAME);
 	}
-	ExecutionStatisticsCollector(String path) {
-		this.pathname = path;
-		this.hostname = HOSTNAME;
-	}
-	
 	ExecutionStatisticsCollector(String path, final String hostname) {
 		this.pathname = path;
 		this.hostname = hostname;
@@ -261,11 +256,14 @@ public class ExecutionStatisticsCollector {
 	}
 
 	public void set(final Selection c) throws IOException {
-		final File udcFile = new File(PATH);
+		final File udcFile = new File(pathname);
 		// Create ~/.tlaplus/ parent directory if it doesn't exist. This will probably
 		// only ever be the case on a development machine where the Toolbox runs from
 		// inside Eclipse with a workspace location ("-data") other than ~/.tlaplus/ .
-		udcFile.getParentFile().mkdirs();
+		final File parent = udcFile.getParentFile();
+		if (parent != null) {
+			parent.mkdirs();
+		}
 		udcFile.createNewFile();
 		
 		try (BufferedWriter br = new BufferedWriter(new FileWriter(udcFile))) {
@@ -276,16 +274,25 @@ public class ExecutionStatisticsCollector {
 	}
 	
 	public Selection get() {
+		// Mirror the decisions of collect0: an explicit opt-out in esc.txt wins even
+		// if the company-level DNS record resolves, and a missing esc.txt does not
+		// prevent company-level reporting.
 		if (isEnabled()) {
+			String line = null;
 			try (BufferedReader br = new BufferedReader(new FileReader(new File(pathname)))) {
-				String line = br.readLine();
-				if (RND_ID_STR.equals(line)) {
-					return Selection.RANDOM_IDENTIFIER;
-				} else {
-					return Selection.ON;
-				}
-			} catch (Exception e) {
+				line = br.readLine();
+			} catch (FileNotFoundException | NoSuchFileException swallow) {
+			} catch (IOException e) {
+				return Selection.NO_ESC;
 			}
+			if (line != null) {
+				if (NO_ESC_STR.equals(line.trim())) {
+					return Selection.NO_ESC;
+				} else if (RND_ID_STR.equals(line.trim())) {
+					return Selection.RANDOM_IDENTIFIER;
+				}
+			}
+			return Selection.ON;
 		}
 		return Selection.NO_ESC;
 	}

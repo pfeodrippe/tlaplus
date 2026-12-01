@@ -31,15 +31,15 @@ import util.Assert;
 import util.UniqueString;
 
 public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaValue {
-  public final FcnParams params;       // the function formals
+  private final FcnParams params;      // the function formals
   public final SemanticNode body;      // the function body
-  public ValueExcept[] excepts;  // the EXCEPTs
-  public final ITool tool;
-  public Context con;
-  public final TLCState state;
-  public final TLCState pstate;
-  public int control;
-  public FcnRcdValue fcnRcd;
+  private ValueExcept[] excepts;  // the EXCEPTs
+  private final ITool tool;
+  private Context con;
+  private final TLCState state;
+  private final TLCState pstate;
+  private int control;
+  public volatile FcnRcdValue fcnRcd;
 
 	/*
 	 * Constructor: E.g. [ s \in {"A", "B", "C"} |-> "foo" ] where s \in {"A", "B",
@@ -251,7 +251,7 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
             }
           }
         }
-        res = (Value) this.tool.eval(this.body, c1, this.state, this.pstate, control);
+        res = evalBody(c1, control);
       }
 
       // Finally, apply the matching excepts on the result.
@@ -361,7 +361,7 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
             }
           }
         }
-        res = (Value) this.tool.eval(this.body, c1, this.state, this.pstate, this.control, this.cm);
+        res = evalBody(c1);
       }
 
       // Finally, apply the matching excepts on the result.
@@ -379,6 +379,14 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
     }
   }
 
+  protected Value evalBody(Context ctx) {
+    return evalBody(ctx, this.control);
+  }
+
+  protected Value evalBody(Context ctx, int control) {
+	return (Value) this.tool.eval(this.body, ctx, this.state, this.pstate, control, this.cm);
+  }
+
   /* This method returns a new function value by taking except. */
   @Override
   public final Value takeExcept(ValueExcept ex) {
@@ -390,6 +398,9 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
         return this.fcnRcd.takeExcept(ex);
       }
       FcnLambdaValue fcn = new FcnLambdaValue(this);
+      // Another worker may have set this.fcnRcd since the check above. The
+      // cache lacks ex, so the copy fcn must not inherit it.
+      fcn.fcnRcd = null;
       if (this.excepts == null) {
         fcn.excepts = new ValueExcept[1];
         fcn.excepts[0] = ex;
@@ -420,6 +431,8 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
         return this.fcnRcd.takeExcept(exs);
       }
       FcnLambdaValue fcn = new FcnLambdaValue(this);
+      // See takeExcept(ValueExcept).
+      fcn.fcnRcd = null;
       int exslen = exs.length;
       if (exslen != 0) {
         int i = 0;
@@ -591,10 +604,11 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
       Value  dom = this.params.domains[0];
       if (dom instanceof IntervalValue) {
         IntervalValue intv = (IntervalValue)dom;
-        if (intv.low != 1) return null;
-        Value [] elems = new Value [intv.high];
-        for (int i = 1; i <= intv.high; i++) {
-          elems[i-1] = select(IntValue.gen(i));
+        final int sz = intv.size();
+        if (intv.low != 1 && sz != 0) return null;
+        Value [] elems = new Value [sz];
+        for (int i = 0; i < sz; i++) {
+          elems[i] = select(IntValue.gen(i + 1));
         }
         if (coverage) {cm.incSecondary(elems.length);}
         return new TupleValue(elems, cm);
@@ -638,7 +652,8 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
   public final Value toFcnRcd() {
     try {
 
-      if (this.fcnRcd == null) {
+      FcnRcdValue fcnRcd = this.fcnRcd;
+      if (fcnRcd == null) {
         int sz = this.params.size();
         FormalParamNode[][] formals = this.params.formals;
         boolean[] isTuples = this.params.isTuples;
@@ -662,13 +677,13 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
             else {
               c1 = c1.cons(formals[0][0], arg);
             }
-            values[idx++] = (Value) this.tool.eval(this.body, c1, this.state, this.pstate, this.control);
+            values[idx++] = evalBody(c1);
           }
 	      if (this.params.domains[0] instanceof IntervalValue) {
 	      	final IntervalValue iv = (IntervalValue) this.params.domains[0];
-	      	this.fcnRcd = new FcnRcdValue(iv, values, cm);
+	      	fcnRcd = new FcnRcdValue(iv, values, cm);
 	      } else {
-	        this.fcnRcd = new FcnRcdValue(domain, values, false, cm);
+	        fcnRcd = new FcnRcdValue(domain, values, false, cm);
 	      }
         }
         else {
@@ -691,13 +706,21 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
                 }
               }
             }
-            values[idx++] = (Value) this.tool.eval(this.body, c1, this.state, this.pstate, this.control);
+            values[idx++] = evalBody(c1);
           }
-          this.fcnRcd = new FcnRcdValue(domain, values, false, cm);
+          fcnRcd = new FcnRcdValue(domain, values, false, cm);
         }
         if (coverage) {cm.incSecondary(sz);}
         if (this.excepts != null) {
-        	// TODO:
+			// Creating fresh ValueExcept instances before takeExcept ensures toFcnRcd() has
+			// no side effects beyond setting fcnRcd. That keeps the FcnLambdaValue safe to
+			// use afterward (e.g. for takeExcept, select, or apply) without its excepts
+			// being mutated by the conversion.
+			final ValueExcept[] excepts = new ValueExcept[this.excepts.length];
+			for (int i = 0; i < this.excepts.length; i++) {
+				excepts[i] = new ValueExcept(this.excepts[i]);
+			}
+			// TODO:
 			// tlc2.tool.simulation.NQSpecTest is the only test in our test suite that
 			// exercises this code path--it works fine. In the general case, however,
 			// it is not clear why the cast to FRV should be safe. As a matter of fact,
@@ -706,10 +729,12 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
 			// Value#toFcnRcd allows null, the cast could be secured with a conditional
 			// and null returned otherwise. In case of null, toString returns the symbolic
 			// value.
-	        this.fcnRcd = (FcnRcdValue)fcnRcd.takeExcept(this.excepts);
+	        fcnRcd = (FcnRcdValue)fcnRcd.takeExcept(excepts);
         }
+        fcnRcd.normalize();
+        this.fcnRcd = fcnRcd;
       }
-      return this.fcnRcd;
+      return fcnRcd;
 
     }
     catch (RuntimeException | OutOfMemoryError e) {
@@ -720,7 +745,7 @@ public class FcnLambdaValue extends Value implements FunctionValue, IFcnLambdaVa
 
 	@Override
 	public final void write(final IValueOutputStream vos) throws IOException {
-		fcnRcd.write(vos);
+		this.toFcnRcd().write(vos);
 	}
   
   /* The fingerprint methods.  */

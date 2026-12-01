@@ -54,6 +54,12 @@ public class ModelChecker extends AbstractChecker
 	 */
 	public static final boolean VETO_CLEANUP = Boolean.getBoolean(ModelChecker.class.getName() + ".vetoCleanup");
 
+	/**
+	 * Versioned sidecar written next to the other checkpoint files. Legacy
+	 * checkpoints simply do not have this file.
+	 */
+	private final CheckpointSettings checkpointSettings;
+
 	private long numberOfInitialStates;
     public FPSet theFPSet; // the set of reachable states (SZ: note the type)
     public IStateQueue theStateQueue; // the state queue
@@ -114,6 +120,8 @@ public class ModelChecker extends AbstractChecker
 
         // Finally, initialize the trace file:
         this.trace = new ConcurrentTLCTrace(this.metadir, this.tool.getRootName(), this.tool);
+
+        this.checkpointSettings = new CheckpointSettings(this.metadir, this.fromChkpt, TLCGlobals.getNumWorkers());
     }
 
     /**
@@ -163,6 +171,15 @@ public class ModelChecker extends AbstractChecker
             {
                 report("exception in init");
                 report(e);
+                // Call-stack replay below is diagnostic only.  It can complete without
+                // reproducing the exception when the first pass has already recorded the
+                // initial state (for example, before liveness evaluation fails).  Retain
+                // the original error code as the fallback when replay succeeds.
+                if (e instanceof Assert.TLCRuntimeException) {
+                    result = ((Assert.TLCRuntimeException) e).errorCode;
+                } else {
+                    result = EC.GENERAL;
+                }
                 // Initial state computation fails with an exception:
                 String msg = e.getMessage();
                 /**
@@ -569,9 +586,7 @@ public class ModelChecker extends AbstractChecker
 		    	} else {
 		    		MP.printError(ec, param);
 		    	}
-				this.trace.printTrace(curState, succState);
-				this.theStateQueue.finishAll();
-				this.notify();
+				printTraceAndStop(curState, succState);
 			}
 		}
 		return true;
@@ -595,9 +610,7 @@ public class ModelChecker extends AbstractChecker
 									unassigned.stream().map(n -> n.getName().toString())
 											.collect(Collectors.joining(", ")) });
 				}
-				this.trace.printTrace(curState, succState);
-				this.theStateQueue.finishAll();
-				this.notify();
+				printTraceAndStop(curState, succState);
 			}
 			return true;
 		}
@@ -609,9 +622,7 @@ public class ModelChecker extends AbstractChecker
 		    if (this.setErrState(curState, succState, true, ec))
 		    {
 				MP.printError(ec, new String[] { param, (e.getMessage() == null) ? e.toString() : e.getMessage() });
-				this.trace.printTrace(curState, succState);
-				this.theStateQueue.finishAll();
-				this.notify();
+				printTraceAndStop(curState, succState);
 			}
 			throw e;
 		}
@@ -666,10 +677,24 @@ public class ModelChecker extends AbstractChecker
 						MP.printError(ec, e);
 					}
 		        }
-				this.trace.printTrace(curState, succState);
-				this.theStateQueue.finishAll();
-				this.notify();
+				printTraceAndStop(curState, succState);
 			}
+		}
+	}
+
+	/**
+	 * Prints the trace of the error that was just reported and stops the workers. If
+	 * printing throws, the exception is reported here: the error state is already set,
+	 * so the worker would drop it and keep checking.
+	 */
+	private void printTraceAndStop(final TLCState curState, final TLCState succState) {
+		try {
+			this.trace.printTrace(curState, succState);
+		} catch (final Throwable e) {
+			MP.printError(EC.GENERAL, e);
+		} finally {
+			this.theStateQueue.finishAll();
+			this.notify();
 		}
 	}
 
@@ -736,12 +761,17 @@ public class ModelChecker extends AbstractChecker
 		this.theStateQueue.beginChkpt();
 		this.trace.beginChkpt();
 		this.theFPSet.beginChkpt();
-		this.theStateQueue.resumeAll();
 		UniqueString.internTbl.beginChkpt(this.metadir);
 		if (this.checkLiveness)
 		{
 			liveCheck.beginChkpt();
 		}
+		// Settings are fixed for the run, but they still follow begin/commit so a
+		// partial write stays in the temporary file and is not recovered.
+		this.checkpointSettings.beginChkpt();
+		// Resume the workers' state-space exploration, which potentially mutates
+		// the intern table and liveness graph.
+		this.theStateQueue.resumeAll();
 		// commit checkpoint:
 		this.theStateQueue.commitChkpt();
 		this.trace.commitChkpt();
@@ -751,6 +781,7 @@ public class ModelChecker extends AbstractChecker
 		{
 			liveCheck.commitChkpt();
 		}
+		this.checkpointSettings.commitChkpt();
     	MP.printMessage(EC.TLC_CHECKPOINT_END);
 	}
 
@@ -801,6 +832,10 @@ public class ModelChecker extends AbstractChecker
         {
             // We recover from previous checkpoint.
             MP.printMessage(EC.TLC_CHECKPOINT_RECOVER_START, this.fromChkpt);
+            // Warn before trace, queue, or fingerprint restoration. A later
+            // recovery failure (for example a different worker layout) must not
+            // hide the fact that the requested settings do not match.
+            this.checkpointSettings.recover();
             this.trace.recover();
             this.theStateQueue.recover();
             this.theFPSet.recover(this.trace);

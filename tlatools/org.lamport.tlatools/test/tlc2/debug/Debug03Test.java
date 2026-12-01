@@ -27,7 +27,6 @@ package tlc2.debug;
 
 import static org.junit.Assert.assertEquals;
 
-import org.eclipse.lsp4j.debug.SetBreakpointsArguments;
 import org.eclipse.lsp4j.debug.StackFrame;
 import org.junit.Test;
 
@@ -45,13 +44,12 @@ public class Debug03Test extends TLCDebuggerTestCase {
 
 	@Test
 	public void testSpec() throws Exception {
+		debugger.setSpecBreakpoint();
 
-		// Assert that the inline breakpoint on Next shows 9 successor states.
-		SetBreakpointsArguments sba = createBreakpointArgument(RM, 9, 1, 1);
-		debugger.setBreakpoints(sba);
 		StackFrame[] stackFrames = debugger.continue_();
-		assertEquals(1, stackFrames.length);
-		assertTLCSuccessorFrame(stackFrames[0], 9, 1, 11, 18, RM, Context.Empty, 9);
+		assertEquals(2, stackFrames.length);
+		assertTLCNextStatesFrame(stackFrames[0], 14, 16, 14, 19, RM, Context.Empty, 9);
+		assertTLCSyntheticStateStackFrame(stackFrames[1], 7, 5, 7, 14, RM, Context.Empty, 1);
 		
 		// Remove all breakpoints and run the spec to completion.
 		debugger.unsetBreakpoints();

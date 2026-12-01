@@ -41,7 +41,7 @@ Prop ==
 PostCondition ==
     TLCGet("spec") = [ impliedinits |-> {},
                 impliedactions |-> 
-                    { [ name |-> "UnnamedAction",
+                    { [ coverage |-> [count |-> 3], name |-> "Prop",
                         location |-> 
                             [ beginLine |-> 39,
                                 beginColumn |-> 10,
@@ -58,13 +58,20 @@ PostCondition ==
                                 endColumn |-> 30,
                                 module |-> "TLCGetLevel" ] ] },
                 impliedtemporals |->
-                    { [ name |-> "UnnamedAction",
+                    { [ name |-> "Prop",
                         location |->
                             [ beginLine |-> 38,
                                 beginColumn |-> 8,
                                 endLine |-> 38,
                                 endColumn |-> 18,
-                                module |-> "TLCGetLevel" ] ] },
+                                module |-> "TLCGetLevel" ] ] ,
+				      [ name |-> "Tautology",
+				        location |->
+				            [ beginLine |-> 144,
+				                beginColumn |-> 14,
+				                endLine |-> 144,
+				                endColumn |-> 31,
+				                module |-> "TLCGetLevel" ] ] },
                 temporals |-> {},
                 actions |->
                     { [ coverage |-> [generated |-> 6, distinct |-> 3],
@@ -134,4 +141,5 @@ PostCondition ==
                                 endColumn |-> 31,
                                 module |-> "TLCGetLevel" ] ] } ]
 
+Tautology == (x = x) ~> (x = x)
 =============================================================================

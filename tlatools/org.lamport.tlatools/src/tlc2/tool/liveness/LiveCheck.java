@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionService;
@@ -20,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import tlc2.TLC;
 import tlc2.TLCGlobals;
@@ -798,9 +800,6 @@ public class LiveCheck implements ILiveCheck {
 					return;
 				}
 				TLCGlobals.mainChecker.printedLivenessErrorStack = true;
-				
-				MP.printError(EC.TLC_TEMPORAL_PROPERTY_VIOLATED);
-				MP.printError(EC.TLC_COUNTER_EXAMPLE);
 
 				final int plen = prefix.size();
 				final List<TLCStateInfo> states = new ArrayList<TLCStateInfo>(plen);
@@ -830,8 +829,18 @@ public class LiveCheck implements ILiveCheck {
 				final TLCStateInfo last = states.get(states.size() - 1);
 				states.set(states.size() -1 , tool.evalAlias(last, last.state));
 
+				// Post-hoc property attribution: treat the safety-like
+				// violation as a lasso where the last state stutters forever.
+				final Set<String> violated = Liveness.findViolatedProperties(tool,
+						states.stream().map(s -> s.getOriginalState()).collect(Collectors.toList()), states.size() - 1);
+				MP.printError(EC.TLC_TEMPORAL_PROPERTY_VIOLATED, violated.toArray(String[]::new));
+				MP.printError(EC.TLC_COUNTER_EXAMPLE);
+
 				for (int i = 0; i < states.size(); i++) {
-					StatePrinter.printInvariantViolationStateTraceState(states.get(i));
+					final TLCStateInfo printable = states.get(i);
+					StatePrinter.printInvariantViolationStateTraceState(printable,
+							StatePrinter.getPreviousState(printable, i == 0 ? null : states.get(i - 1)),
+							(int) printable.stateNumber);
 				}
 				
 				// Stop subsequent state-space exploration.
@@ -889,12 +898,14 @@ public class LiveCheck implements ILiveCheck {
 				final int tidx1 = tnode1.getIndex();
 				final long ptr1 = dgraph.getPtr(fp, tidx1);
 				if (tnode1.isConsistent(s, tool)) {
-					if (tnode1.isAccepting() && this.errorGraphNode == null) {
+					if (tnode1.isAccepting() && this.errorGraphNode == null && oos.hasEmptyPEM()) {
 						// MAK 01/2022:
 						//
 						// If tnode1 is a sink in the tableau graph, i.e., it is accepting and state s
 						// (from the state-graph) is consistent with this tnode1, we know that s is the
-						// final state of a counter-example of a safety property.
+						// final state of a counter-example of a safety property.  This optimization
+						// applies only when hasEmptyPEM() is true (the negated property has no PEM
+						// conditions); otherwise a liveness check is required and we must not short-circuit.
 						//
 						// What then has to happen is to reconstruct the path in the behavior graph
 						// (TableauGraph) from some initial node to the GraphNode node (with

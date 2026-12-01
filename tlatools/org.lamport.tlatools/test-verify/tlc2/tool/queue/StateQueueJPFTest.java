@@ -30,14 +30,17 @@ import java.io.IOException;
 import org.junit.Test;
 
 import gov.nasa.jpf.util.test.TestJPF;
+import tlc2.TLCGlobals;
 import tlc2.tool.TLCState;
 
 public class StateQueueJPFTest extends TestJPF {
 
+    private static final int WORKERS = 2;
+
     private final StateQueue queue = new DummyStateQueue();
     private final TLCState tlcState = new DummyTLCState();
     private final Thread mainThread = new Thread(new MainTask(queue), "Main");
-    private final Thread[] workerThreads = new Thread[3];
+    private final Thread[] workerThreads = new Thread[WORKERS];
 
     public StateQueueJPFTest() {
         // Initialize the worker threads
@@ -54,6 +57,11 @@ public class StateQueueJPFTest extends TestJPF {
     public void test() {
         if (verifyNoPropertyViolation()) {
             try {
+                TLCGlobals.setNumWorkers(WORKERS);
+
+                // Seed the queue so workers exercise queue access instead of immediately finishing.
+                queue.enqueue(tlcState);
+
                 // Start the threads only if they are not already started
                 mainThread.start();
 
@@ -71,44 +79,6 @@ public class StateQueueJPFTest extends TestJPF {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-        }
-    }
-
-    private static class MainTask implements Runnable {
-        private final StateQueue queue;
-
-        public MainTask(StateQueue queue) {
-            this.queue = queue;
-        }
-
-        @Override
-        public void run() {
-            queue.suspendAll();
-            // critical section (taking a checkpoint)
-            queue.resumeAll();
-        }
-    }
-
-    private static class WorkerTask implements Runnable {
-        private final StateQueue queue;
-        private final TLCState tlcState;
-
-        public WorkerTask(StateQueue queue, TLCState tlcState) {
-            this.queue = queue;
-            this.tlcState = tlcState;
-        }
-
-        @Override
-        public void run() {
-            for (int i = 0; i < 3; i++) {
-                TLCState state = queue.dequeue();
-                if (state == null) {
-                    queue.finishAll();
-                    return;
-                }
-                queue.enqueue(tlcState);
-            }
-            queue.finishAll();
         }
     }
 

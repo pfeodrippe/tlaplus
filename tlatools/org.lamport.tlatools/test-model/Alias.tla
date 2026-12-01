@@ -69,6 +69,13 @@ Alias == IF TLCGet("config").mode = "simulate" THEN
           te |-> ENABLED Next,      \* Trace Expression
           lvl |-> [ i \in {1,2} |-> TLCGet("level")]]
 
+\* Omits x, which Prop refers to.
+YAlias == [y |-> y]
+
+\* Violated by the step from x = 3 to x = 4. TLC finds the violation in the
+\* behavior graph, like a safety property.
+SafetyProp == [](x >= 3 => [](x < 4))
+
 PostCondition ==
 	/\ TLCGet("config").mode = "bfs" => TLCSet(42, TLCGet("generated"))
   	/\ CounterExample = 
@@ -405,6 +412,8 @@ PostConditionLasso ==
 			        <<2, [x |-> 2, y |-> TRUE]>>,
 			        <<3, [x |-> 3, y |-> FALSE]>>,
 			        <<4, [x |-> 4, y |-> TRUE]>> } ]
+
+Tautology == (vars = vars) ~> (vars = vars)
 
 PostConditionStuttering ==
   	/\ IF CounterExample.state = {} THEN TRUE ELSE CounterExample = 

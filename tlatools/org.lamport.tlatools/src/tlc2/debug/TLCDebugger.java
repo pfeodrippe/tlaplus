@@ -25,7 +25,6 @@
  ******************************************************************************/
 package tlc2.debug;
 
-import java.io.IOException;
 import java.io.PipedOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -93,9 +92,9 @@ import tla2sany.st.Location;
 import tlc2.TLCGlobals;
 import tlc2.tool.Action;
 import tlc2.tool.INextStateFunctor;
+import tlc2.tool.IStateFunctor;
 import tlc2.tool.StatefulRuntimeException;
 import tlc2.tool.TLCState;
-import tlc2.tool.impl.DebugTool;
 import tlc2.tool.impl.Tool;
 import tlc2.tool.impl.Tool.Mode;
 import tlc2.util.Context;
@@ -113,6 +112,8 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		this.step = Step.In;
 		this.haltExp = true;
 		this.haltInv = true;
+		// Turned off by default due to legacy reasons. Turning it on by default would
+		// require changing almost all test cases.
 	}
 
 	public TLCDebugger(final Step s, final boolean halt) {
@@ -144,7 +145,8 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		// The capabilities define customizations how the debugger will interact with
 		// this debuggee. Declaring no capabilities causes the most simple protocol to
 		// be used.
-		final Capabilities capabilities = new Capabilities();
+		final TLCCapabilities capabilities = new TLCCapabilities();
+		capabilities.setSupportsGotoState(TLCGlobals.simulator != null);
 		capabilities.setSupportsEvaluateForHovers(true);
 		capabilities.setSupportsTerminateRequest(true);
 		// Don't support ExceptionInfo requests. The previous git commit of the one that
@@ -169,7 +171,7 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		// by SANY.
 		capabilities.setSupportsConditionalBreakpoints(true);
 		capabilities.setSupportsLogPoints(false);
-		// TODO: Implement stepping back for model-checking and simulation/generation.
+		// TODO: Implement stepping back for model-checking.
 		// Stepping back would be hugely useful especially because TLC's evaluation behavior might be 
 		// surprising (non-determinism). This can cause users to miss the stack-frame they wish to see.
 		// Implementing arbitrary navigation along stack-frames is impossible unless one implements
@@ -246,11 +248,14 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 	}
 
 	private ExceptionBreakpointsFilter[] getExceptionBreakpointFilters() {
+		final List<ExceptionBreakpointsFilter> baseFilters = new ArrayList<>();
+
 		final ExceptionBreakpointsFilter filter = new ExceptionBreakpointsFilter();
 		filter.setDefault_(this.haltExp);
 		filter.setFilter("ExceptionBreakpointsFilter");
 		filter.setLabel("Halt (break) on exceptions");
 		filter.setDescription("TLC will halt when it encounters a silly expression");
+		baseFilters.add(filter);
 
 		final ExceptionBreakpointsFilter unsat = new ExceptionBreakpointsFilter();
 		unsat.setDefault_(this.haltUnsat != null);
@@ -259,22 +264,51 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		unsat.setDescription("TLC will halt when a successor state does not satisfy the next-state relation.");
 		unsat.setConditionDescription("A constant, state, or action level formula");
 		unsat.setSupportsCondition(true);
+		baseFilters.add(unsat);
 
-		if (this.tool.getMode() == Mode.MC_DEBUG) {
+		final ExceptionBreakpointsFilter spec = new ExceptionBreakpointsFilter();
+		spec.setDefault_(this.haltSpec != null);
+		spec.setFilter("SpecBreakpointsFilter");
+		spec.setLabel("Halt (break) after Init and Next");
+		spec.setDescription("TLC will halt after initial- and next-states have been generated.");
+		spec.setConditionDescription("Init: constant or state formula. Next: constant, state, or action-level formula.");
+		spec.setSupportsCondition(true);
+		baseFilters.add(spec);
+
+		if (this.tool.getMode() != Mode.MC_DEBUG) {
 			// Halting on violations/invariants does not work with exhaustive search.
 			// See the following two git commits to find out why:
 			// e81e1e2b19b7a03f74d245cac009e84a0415e45d
 			// 42f251546ce99c19f1a7a44310816527a15ade2b
-			return new ExceptionBreakpointsFilter[] { filter, unsat };
-		} else {
+			// MKU: Unfortunately, the corresponding git commits are nowhere to be found in
+			// the repository.
 			final ExceptionBreakpointsFilter violations = new ExceptionBreakpointsFilter();
 			violations.setDefault_(this.haltInv);
 			violations.setFilter("InvariantBreakpointsFilter");
 			violations.setLabel("Halt (break) on violations");
 			violations.setDescription("TLC will halt when an invariant is violated.");
-
-			return new ExceptionBreakpointsFilter[] { filter, unsat, violations };
+			baseFilters.add(violations);
 		}
+
+		// Add a warning dummy breakpoint if TLC is running with multiple workers.
+		// The debugger only attaches to one worker, so breakpoints will only fire
+		// for that worker.
+		// NOTE: A similar warning message is also sent to the Debug Console in
+		// AttachingDebugger.launch().
+		if (TLCGlobals.getNumWorkers() > 1) {
+			final ExceptionBreakpointsFilter warning = new ExceptionBreakpointsFilter();
+			warning.setDefault_(false);
+			warning.setFilter("MultiWorkerWarningFilter");
+			warning.setLabel("⚠️  MULTIPLE WORKER WARNING: Breakpoints only fire for one worker (use -workers 1)");
+			warning.setDescription(
+					"The debugger only attaches to one worker thread. With multiple workers, the breakpoints in this list will only fire if they occur in the attached worker. Breakpoint triggers in other workers will be missed. To consistently catch all breakpoint triggers, restart TLC with -workers 1.");
+			warning.setSupportsCondition(false);
+
+			// Prepend the warning filter to the list
+			baseFilters.add(0, warning);
+		}
+
+		return baseFilters.toArray(new ExceptionBreakpointsFilter[0]);
 	}
 
 	@Override
@@ -282,6 +316,13 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		final Set<String> asSet = Arrays.stream(args.getFilterOptions()).map(fo -> fo.getFilterId()).collect(Collectors.toSet());
 		this.haltExp = asSet.contains("ExceptionBreakpointsFilter");
 		this.haltInv = asSet.contains("InvariantBreakpointsFilter");
+
+		this.haltSpec = Arrays.stream(args.getFilterOptions())
+				.filter(fo -> fo.getFilterId().equals("SpecBreakpointsFilter"))
+				.map(fo -> new TLCSourceBreakpoint(tool.getSpecProcessor(),
+						fo.getCondition() != null && !fo.getCondition().isBlank() ? fo.getCondition() : "TRUE"))
+				.findAny().orElse(null);
+
 
 		this.haltUnsat = Arrays.stream(args.getFilterOptions())
 				.filter(fo -> fo.getFilterId().equals("UnsatisfiedBreakpointsFilter"))
@@ -299,23 +340,8 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 			return CompletableFuture.completedFuture(this.stack.stream().filter(f -> f.getId() == args.getFrameId())
 					.findAny().map(f -> f.get(args)).orElse(new EvaluateResponse()));
 		} else if (EvaluateArgumentsContext.REPL.equals(args.getContext())) {
-			if ("violate".equalsIgnoreCase(args.getExpression())) {
-				DebugTool.setForceViolation();
-				return CompletableFuture.completedFuture(new EvaluateResponse());
-			}
-			// TODO: Users can enter (arbitrary) expressions in the front-end's "Debug
-			// Console". We could try to handle valid TLA+ expressions here, but SANY
-			// unfortunately lacks incremental parsing.  Study related discussion started
-			// in http://discuss.tlapl.us/msg01427.html and continued offline in the involved
-			// inboxes.
-			// This is a poor-man's version of debugger commands:
-			// https://github.com/microsoft/debug-adapter-protocol/issues/231
-			// https://github.com/microsoft/debug-adapter-protocol/issues/216
-			try {
-				pipedOutputStream.write((args.getExpression() + "\n").getBytes());
-			} catch (IOException notExpectedToHappen) {
-				notExpectedToHappen.printStackTrace();
-			}
+			return CompletableFuture.completedFuture(this.stack.stream().filter(f -> f.getId() == args.getFrameId())
+					.findAny().map(f -> f.evaluate(args.getExpression())).orElse(new EvaluateResponse()));
 		} else if ("variables".equals(args.getContext())) {
 			// The front-end passes "variables" as the context when users select a variable
 			// in the variables view and invoke the copy-to-clipboard action. Since the
@@ -332,10 +358,10 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 			return CompletableFuture.completedFuture(response);
 		} else if (EvaluateArgumentsContext.CLIPBOARD.equals(args.getContext())) {
 			return CompletableFuture.completedFuture(this.stack.stream().filter(f -> f.getId() == args.getFrameId())
-					.findAny().map(f -> f.getWatchWithFallback(args.getExpression())).orElse(new EvaluateResponse()));
+					.findAny().map(f -> f.evaluate(args.getExpression())).orElse(new EvaluateResponse()));
 		} else if ("watch".equals(args.getContext())) {
 			return CompletableFuture.completedFuture(this.stack.stream().filter(f -> f.getId() == args.getFrameId())
-					.findAny().map(f -> f.getWatch(args.getExpression())).orElse(new EvaluateResponse()));
+					.findAny().map(f -> f.evaluate(args.getExpression())).orElse(new EvaluateResponse()));
 		}
 		return CompletableFuture.completedFuture(new EvaluateResponse());
 	}
@@ -374,6 +400,7 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		step = Step.Continue;
 		haltExp = false;
 		haltInv = false;
+		haltSpec = null;
 		haltUnsat = null;
 		this.notify();
 		
@@ -457,15 +484,10 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 					breakpoint.setMessage("A Next breakpoint does not support a hit condition.");
 				}
 				
-				if (moduleNode != null && sbp.getCondition() != null && !sbp.getCondition().isEmpty()) {
-					// see tlc2.debug.TLCStateStackFrame.matches(TLCSourceBreakpoint)
-					final OpDefNode odn = moduleNode.getOpDef(sbp.getCondition());
-					if (odn == null) {
-						breakpoint.setVerified(false);
-						breakpoint.setMessage(String.format(
-								"The  %s  definition, used as the breakpoint expression, could not be found in the specification  %s.",
-								sbp.getCondition(), module));
-					}
+				if (moduleNode != null && sbp.getCondition() != null && !sbp.getCondition().isEmpty()
+						&& sbp.getConditionException() != null) {
+					breakpoint.setVerified(false);
+					breakpoint.setMessage(sbp.getConditionException().getMessage());
 				}
 				
 				final Source source = args.getSource();
@@ -493,6 +515,27 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 			res.setStackFrames(new StackFrame[0]);
 			res.setTotalFrames(0);
 			return CompletableFuture.completedFuture(res);
+		}
+		
+		// TLCSyntheticStateStackFrame are pushed onto the stack to display the current
+		// execution trace in the frontend's Call Stack. The Call Stack begins with the
+		// initial state, continues through the current state, and is then followed by
+		// the regular Call Stack frames (for example, those corresponding to the
+		// currently evaluated formula). These stack frames are pushed and popped
+		// (see haltExecution below) manually rather than being managed automatically by
+		// DebugTool like ordinary TLCStackFrames. The reason is compatibility with BFS
+		// mode. In BFS mode, TLC evicts TLCState instances from memory (for example,
+		// via the StateQueue) to conserve memory. If these states were pushed onto the
+		// debugger's stack, they would be retained indefinitely, preventing eviction
+		// and causing unnecessary memory growth.
+		// Moreover, the TLCSyntheticStateStackFrame are only created when the frontend
+		// requests the Call Stack via this method. In other words, if the frontend never
+		// requests the stack frames, these stack frames are never created.
+		// Peeking the last frame makes stackTrace(..) idempotent. 
+		if (!(stack.peekLast() instanceof TLCSyntheticStateStackFrame) && stack.peek() instanceof TLCStateStackFrame) {
+			// A TLCStateStackFrame gives us the current state from which we can obtain the
+			// trace.
+			stack.addAll(((TLCStateStackFrame) stack.peek()).getTraceAsStackFrames());
 		}
 
 		int from = 0;
@@ -662,6 +705,18 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 
 		return CompletableFuture.completedFuture(null);
 	}
+	
+	@Override
+	public synchronized CompletableFuture<Void> gotoState(GotoStateArgument args) {
+		LOGGER.finer("selectSuccessor");
+
+		if (!stack.isEmpty() && stack.peek().handle(this)) {
+			return this.stack.peek().gotoState(this, args.getVariablesReference());
+		}
+
+		this.notify();
+		return CompletableFuture.completedFuture(null);
+	}
 
 	// 8888888888888888888888888888888888888888888888888888888888888888888888888 //
 
@@ -679,6 +734,8 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 	
 	private volatile boolean haltExp;
 	private volatile boolean haltInv;
+	
+	private volatile TLCSourceBreakpoint haltSpec;
 	private volatile TLCSourceBreakpoint haltUnsat;
 
 	private volatile boolean executionIsHalted = false;
@@ -709,15 +766,6 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 	}
 
 	@Override
-	public synchronized StepDirection pushFrame(Tool tool, OpDefNode expr, Context c, TLCState s,
-			Action a, INextStateFunctor fun) {
-		final TLCSuccessorsStackFrame frame = new TLCSuccessorsStackFrame(stack.peek(), expr, c, tool, s, a, fun);
-		stack.push(frame);
-		haltExecution(frame, this.stack.size());
-		return frame.getDirection();
-	}
-
-	@Override
 	public synchronized IDebugTarget popFrame(Tool tool, OpDefNode expr, Context c, TLCState s, Action a,
 			INextStateFunctor fun) {
 		final TLCStackFrame frame = this.stack.peek();
@@ -737,23 +785,9 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 	}
 
 	@Override
-	public synchronized StepDirection pushFrame(TLCState s, Action a, TLCState t) {
-		final TLCStepActionStackFrame frame = new TLCStepActionStackFrame(this.stack.peek(), tool, s, a, t);
-		stack.push(frame);
-		haltExecution(frame, this.stack.size());
-		return frame.getStepDirection(); // Note different return type here!
-	}
-
-	@Override
 	public synchronized IDebugTarget popFrame(TLCState state) {
 		TLCStackFrame f = this.stack.peek();
 		return popFrame(f.getTool(), f.getNode(), f.getContext(), state);
-	}
-
-	@Override
-	public synchronized IDebugTarget popFrame(TLCState s, TLCState t) {
-		//TODO This swallows the predecessor!
-		return popFrame(t);
 	}
 
 	@Override
@@ -894,6 +928,54 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 	}
 	
 	@Override
+	public synchronized IDebugTarget pushNextStatesFrame(Tool tool, INextStateFunctor functor, TLCState state) {
+		// getNextStateSpec returns null if there is no next-state, i.e., a spec without INIT/NEXT or SPEC.
+		final Action next = tool.getNextStateSpec() == null ? Action.UNKNOWN : tool.getNextStateSpec();
+		final TLCStackFrame frame = new TLCNextStatesStackFrame(stack.peek(), next.pred, next.con, tool, state, functor,
+				next);
+		stack.push(frame);
+		return this;
+	}
+
+	@Override
+	public synchronized IDebugTarget popNextStatesFrame(Tool tool, INextStateFunctor functor, TLCState state) {
+		final TLCStackFrame frame = stack.peek();
+		assert frame instanceof TLCNextStatesStackFrame;
+		if (haltSpec != null && frame.matches(haltSpec)) {
+			haltExecution(frame);
+		}
+		stack.pop();
+		return this;
+	}
+	
+	@Override
+	public synchronized IDebugTarget pushInitStatesFrame(Tool tool, IStateFunctor functor) {
+		// A spec with no INIT/NEXT or SPEC (just ASSUMEs) has no InitStateSpec. Use the
+		// UNKNOWN action to avoid an NPE.
+		final Action init = tool.getInitStateSpec().isEmpty() ? Action.UNKNOWN
+				: (Action) tool.getInitStateSpec().firstElement(); // TODO handle multiple inits?
+		final TLCStackFrame frame = new TLCInitStatesStackFrame(stack.peek(), init.pred, init.con, tool, functor);
+		stack.push(frame);
+		return this;
+	}
+	
+	@Override
+	public synchronized IDebugTarget popInitStatesFrame(Tool tool, IStateFunctor functor) {
+		assert stack.peek() instanceof TLCInitStatesStackFrame;
+		final TLCInitStatesStackFrame frame = (TLCInitStatesStackFrame) stack.peek();
+		// The list of Initials is empty when debugging simulation mode and breaking on
+		// `Init` the very first time (reason: IStateFunctor is the StateVec of
+		// Simulator and not the ExplorationWorker instance). Ignore this frame and
+		// continue because the debugger will momentarily hit the next
+		// TLCInitialStatesStackFrame with the ExplorationWorker functor.
+		if (haltSpec != null && !frame.getStates().isEmpty() && frame.matches(haltSpec)) {
+			haltExecution(frame);
+		}
+		stack.pop();
+		return this;
+	}
+	
+	@Override
 	public synchronized IDebugTarget pushUnsatisfiedFrame(Tool tool, SemanticNode expr, Context c, TLCState state) {
 		final TLCStackFrame frame = new TLCStateStackFrame(stack.peek(), expr, c, tool, state);
 		stack.push(frame);
@@ -967,16 +1049,16 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		if (matches(step, sourceFrame, frame)) {
 			haltExecution(frame);
 		} else if (matches(frame)) {
-			// Calling pre/postHalt because stack frame decided to halt and might want to do
-			// something specific. It does not giving control to the frame in the if branch
-			// because the frame wasn't involved in the decision to halt.
-			frame.preHalt(this);
 			haltExecution(frame);
-			frame.postHalt(this);
 		}
 	}
 
 	protected void haltExecution(final TLCStackFrame frame) {
+		// Calling pre/postHalt because stack frame decided to halt and might want to do
+		// something specific. It does not giving control to the frame in the if branch
+		// because the frame wasn't involved in the decision to halt.
+		frame.preHalt(this);
+
 		sendStopped(frame);
 
 		try {
@@ -988,6 +1070,13 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 		} catch (InterruptedException notExpectedToHappen) {
 			notExpectedToHappen.printStackTrace();
 			java.lang.Thread.currentThread().interrupt();
+		}
+		
+		// Remove all "virtual" frames that were added to show the trace of states (see
+		// stackTrace above).
+		while (!stack.isEmpty() && stack.peekLast() instanceof TLCSyntheticStateStackFrame) {
+			final TLCStackFrame f = stack.pollLast();
+			assert f instanceof TLCSyntheticStateStackFrame;
 		}
 		
 		if (Step.Reset == step) {
@@ -1007,6 +1096,8 @@ public abstract class TLCDebugger extends AbstractDebugger implements IDebugTarg
 			// those targets.
 			throw new ResetEvalException(stack.getLast());
 		}
+
+		frame.postHalt(this);
 	}
 
 	protected void sendStopped(final TLCStackFrame frame) {

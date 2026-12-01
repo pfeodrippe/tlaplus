@@ -44,6 +44,7 @@ import tlc2.tool.IContextEnumerator;
 import tlc2.tool.INextStateFunctor;
 import tlc2.tool.IStateFunctor;
 import tlc2.tool.ITool;
+import tlc2.tool.PossibleAction;
 import tlc2.tool.StateVec;
 import tlc2.tool.TLCState;
 import tlc2.tool.TLCStateFun;
@@ -431,7 +432,7 @@ public abstract class Tool
   }
 
   @Override
-  public final void getInitStates(IStateFunctor functor) {
+  public void getInitStates(IStateFunctor functor) {
 	  Vect<Action> init = this.getInitStateSpec();
 	  ActionItemList acts = ActionItemListExt.Empty;
       // MAK 09/11/2018: Tail to head iteration order cause the first elem added with
@@ -491,7 +492,7 @@ public abstract class Tool
             Context c1 = c;
             for (int i = 0; i < subs.length; i++) {
               Subst sub = subs[i];
-              c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? sub.getCM() : cm, toolId));
+              c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? cm.getSubst(sub) : cm, toolId));
             }
             this.getInitStates(init1.getBody(), acts, c1, ps, states, cm);
             return;
@@ -780,6 +781,40 @@ public abstract class Tool
             this.getInitStates(acts, ps, states, cm);
             return;
           }
+        case OPCODE_subseteq: // x' \subseteq S; code largely adapted from OPCODE_in
+          {
+            SymbolNode var = this.getVar(args[0], c, false, toolId);
+            if (var == null || var.getName().getVarLoc() < 0) {
+              Value bval = this.eval(init, c, ps, TLCState.Empty, EvalControl.Init, cm);
+              if (!((BoolValue)bval).val) {
+                return;
+              }
+            }
+            else {
+              UniqueString varName = var.getName();
+              Value lval = (Value) ps.lookup(varName);
+              Value rset = this.eval(args[1], c, ps, TLCState.Empty, EvalControl.Init, cm);
+              SubsetValue rval = (SubsetValue)setSource(args[1], new SubsetValue(rset, cm));
+              rval = (SubsetValue)setSource(args[1], rval);
+              if (lval == null) {
+                ValueEnumeration Enum = rval.elements();
+                Value elem;
+                while ((elem = Enum.nextElement()) != null) {
+                  ps.bind(varName, elem);
+                  this.getInitStates(acts, ps, states, cm);
+                  ps.unbind(varName);
+                }
+                return;
+              }
+              else {
+                if (!rval.member(lval)) {
+                  return;
+                }
+              }
+            }
+            this.getInitStates(acts, ps, states, cm);
+            return;
+          }
         case OPCODE_in:
           {
             SymbolNode var = this.getVar(args[0], c, false, toolId);
@@ -934,7 +969,7 @@ public abstract class Tool
   	Context c1 = c;
   	for (int i = 0; i < slen; i++) {
   	  Subst sub = subs[i];
-  	  c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? sub.getCM() : cm, toolId));
+  	  c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? cm.getSubst(sub) : cm, toolId));
   	}
   	return this.getNextStates(action, pred1.getBody(), acts, c1, s0, s1, nss, cm);
   }
@@ -1341,6 +1376,49 @@ public abstract class Tool
 	    }
 	    return this.getNextStates(action, acts, s0, s1, nss, cm);
 	  }
+	case OPCODE_subseteq: // x' \subseteq S; code largely adapted from OPCODE_in
+	  {
+	    SymbolNode var = this.getPrimedVar(args[0], c, false);
+	    if (var == null) {
+	      Value bval = this.eval(pred, c, s0, s1, EvalControl.Clear, cm);
+	      if (!((BoolValue)bval).val) {
+	        return resState;
+	      }
+	    }
+	    else {
+	      UniqueString varName = var.getName();
+	      Value lval = (Value) s1.lookup(varName);
+	      Value rset = this.eval(args[1], c, s0, s1, EvalControl.Clear, cm);
+	      SubsetValue rval = (SubsetValue)setSource(args[1], new SubsetValue(rset, cm));
+	      if (lval == null) {
+	        if (PROBABILISTIC) {
+	          final ValueEnumeration Enum = rval.elements(Ordering.RANDOMIZED);
+	          Value elem;
+	          while ((elem = Enum.nextElement()) != null) {
+	            resState.bind(varName, elem);
+	            resState = this.getNextStates(action, acts, s0, resState, nss, cm);
+	            resState.unbind(varName);
+	            if (nss.hasStates()) {
+	              return resState;
+	            }
+	          }
+	        }
+
+	        ValueEnumeration Enum = rval.elements();
+	        Value elem;
+	        while ((elem = Enum.nextElement()) != null) {
+	          resState.bind(varName, elem);
+	          resState = this.getNextStates(action, acts, s0, resState, nss, cm);
+	          resState.unbind(varName);
+	        }
+	        return resState;
+	      }
+	      else if (!rval.member(lval)) {
+	        return resState;
+	      }
+	    }
+	    return this.getNextStates(action, acts, s0, s1, nss, cm);
+	  }
 	case OPCODE_in:
 	  {
 	    SymbolNode var = this.getPrimedVar(args[0], c, false);
@@ -1615,7 +1693,7 @@ public abstract class Tool
 			}
 		} catch (EvalException | TLCRuntimeException e) {
 			// Compare evalAlias(TLCStateInfo current, TLCState successor, Context ctxt) below.
-			return new RecordValue(new RecordValue(current), UniqueString.of("_ALIASEvalError"),
+			return new RecordValue(new RecordValue(current), RecordValue.PrintTLCState._ALIAS_EVAL_ERROR,
 					new StringValue(e.getMessage())).toState();
 		}
 		
@@ -1682,7 +1760,7 @@ public abstract class Tool
 			//
 			// see https://github.com/tlaplus/tlaplus/issues/543
 			return new AliasTLCStateInfo(new RecordValue((RecordValue) current.toRecordValue(),
-					UniqueString.of("_ALIASEvalError"), new StringValue(e.getMessage())).toState(), current);
+					RecordValue.PrintTLCState._ALIAS_EVAL_ERROR, new StringValue(e.getMessage())).toState(), current);
 		}
 		
 		return current;
@@ -1748,7 +1826,7 @@ public abstract class Tool
         case DecimalKind:
         case StringKind:
           {
-            return (Value) WorkerValue.mux(expr.getToolObject(toolId));
+            return (Value) expr.getToolObject(toolId);
           }
         case AtNodeKind:
           {
@@ -1756,7 +1834,7 @@ public abstract class Tool
           }
         case OpArgKind:
           {
-            return evalImplOpArgKind((OpArgNode) expr, c, s0, s1, cm);
+            return evalImplOpArgKind((OpArgNode) expr, c, s0, s1, control, cm);
           }
         default:
           {
@@ -1789,7 +1867,7 @@ public abstract class Tool
   	Context c1 = c;
   	for (int i = 0; i < slen; i++) {
   	  Subst sub = subs[i];
-  	  c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, true, coverage ? sub.getCM() : cm, toolId));
+  	  c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, true, coverage ? cm.getSubst(sub) : cm, toolId));
   	}
   	return this.eval(expr1.getBody(), c1, s0, s1, control, cm);
   }
@@ -1807,11 +1885,11 @@ public abstract class Tool
   }
   
   @ExpectInlined
-  private final Value evalImplOpArgKind(OpArgNode expr1, Context c, TLCState s0, TLCState s1, final CostModel cm) {
+  private final Value evalImplOpArgKind(OpArgNode expr1, Context c, TLCState s0, TLCState s1, final int control, final CostModel cm) {
   	SymbolNode opNode = expr1.getOp();
   	Object val = this.lookup(opNode, c, false);
   	if (val instanceof OpDefNode) {
-  	  return setSource(expr1, new OpLambdaValue((OpDefNode)val, this, c, s0, s1, cm));
+  	  return setSource(expr1, new OpLambdaValue((OpDefNode)val, this, c, s0, s1, control, cm));
   	}
   	return (Value)val;
   }
@@ -2329,7 +2407,7 @@ public abstract class Tool
         case OPCODE_rs:     // RcdSelect
           {
             Value rval = this.eval(args[0], c, s0, s1, control, cm);
-            Value sval = (Value) WorkerValue.mux(args[1].getToolObject(toolId));
+            Value sval = (Value) args[1].getToolObject(toolId);
             if (rval instanceof RecordValue) {
               Value result = (Value) ((RecordValue)rval).select(sval);
               if (result == null) {
@@ -2388,7 +2466,7 @@ public abstract class Tool
             Value rhs = this.eval(args[1], c, s0, s1, control, cm);
             return setSource(expr, new SetOfFcnsValue(lhs, rhs, cm));
           }
-        case OPCODE_sso:    // SubsetOf
+        case OPCODE_sso:    // SubsetOf: {x \in S : P(x)}
           {
             SemanticNode pred = args[0];
             SemanticNode inExpr = expr.getBdedQuantBounds()[0];
@@ -2478,7 +2556,7 @@ public abstract class Tool
             }
             return (((BoolValue)arg).val) ? BoolValue.ValFalse : BoolValue.ValTrue;
           }
-        case OPCODE_subset:
+        case OPCODE_subset:  // SUBSET prefix operator (aka powerset)
           {
             Value arg = this.eval(args[0], c, s0, s1, control, cm);
 			return setSource(expr, new SubsetValue(arg, cm));
@@ -2579,7 +2657,7 @@ public abstract class Tool
             Value arg2 = this.eval(args[1], c, s0, s1, control, cm);
             return arg1.equals(arg2) ? BoolValue.ValFalse : BoolValue.ValTrue;
           }
-        case OPCODE_subseteq:
+        case OPCODE_subseteq:   // P \subseteq Q
           {
             Value arg1 = this.eval(args[0], c, s0, s1, control, cm);
             Value arg2 = this.eval(args[1], c, s0, s1, control, cm);
@@ -2589,7 +2667,7 @@ public abstract class Tool
             }
             return ((Enumerable) arg1).isSubsetEq(arg2);
           }
-        case OPCODE_in:
+        case OPCODE_in:  // e \in S
           {
             Value arg1 = this.eval(args[0], c, s0, s1, control, cm);
             Value arg2 = this.eval(args[1], c, s0, s1, control, cm);
@@ -2926,7 +3004,7 @@ public abstract class Tool
             Context c1 = c;
             for (int i = 0; i < slen; i++) {
               Subst sub = subs[i];
-              c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? sub.getCM() : cm, toolId));
+              c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, coverage ? cm.getSubst(sub) : cm, toolId));
             }
             return this.enabled(pred1.getBody(), acts, c1, s0, s1, cm);
           }
@@ -3324,6 +3402,43 @@ public abstract class Tool
             Assert.fail("In computing ENABLED, TLC encountered a temporal formula" + " (a -+-> formula).\n" + pred, pred, c);
             return null; // make compiler happy
           }
+        case OPCODE_subseteq: // x' \subseteq S; code largely adapted from OPCODE_in
+          {
+            SymbolNode var = this.getPrimedVar(args[0], c, true);
+            if (var == null)
+            {
+                Value bval = this.eval(pred, c, s0, s1, EvalControl.Enabled, cm);
+                if (!((BoolValue) bval).val) {
+                  return null;
+                }
+            } else
+            {
+              UniqueString varName = var.getName();
+              Value lval = (Value) s1.lookup(varName);
+              Value rset = this.eval(args[1], c, s0, s1, EvalControl.Enabled, cm);
+              SubsetValue rval = (SubsetValue)setSource(args[1], new SubsetValue(rset, cm));
+              if (lval == null)
+              {
+                ValueEnumeration Enum = rval.elements();
+                Value val;
+                while ((val = Enum.nextElement()) != null)
+                {
+                  TLCState s2 = s1.bind(var, val);
+                  s2 = this.enabled(acts, s0, s2, cm);
+                  if (s2 != null) {
+                    return s2;
+                  }
+                }
+                return null;
+              } else
+              {
+                if (!rval.member(lval)) {
+                  return null;
+                }
+              }
+            }
+            return this.enabled(acts, s0, s1, cm);
+          }
         case OPCODE_in:
           {
             SymbolNode var = this.getPrimedVar(args[0], c, true);
@@ -3566,19 +3681,25 @@ public abstract class Tool
 
 	private final int checkPostConditionWithContext(final Context ctxt) {
 		// User request: http://discuss.tlapl.us/msg03658.html
-		final ExprNode[] postConditions = getPostConditionSpecs();
+		final Action[] postConditions = getPostConditionSpecs();
 		for (int i = 0; i < postConditions.length; i++) {
-			final ExprNode en = postConditions[i];
+			final Action pc = postConditions[i];
 			try {
-				if (!isValid(en, ctxt)) {
-					// It's not an assumption because the expression doesn't appear inside
-					// an ASSUME, but good enough for this prototype.
-					return MP.printError(EC.TLC_ASSUMPTION_FALSE, en.toString());
+				// Cast is safe: postconditions are constant-level operator bodies (OpDefNode.getBody()),
+			    // which are always ExprNode instances.
+			    if (!isValid((ExprNode) pc.pred, ctxt)) {
+					// A PossibleAction checks a single predicate and reports the user's name
+					// and location for it, so this names an unwitnessed predicate even when
+					// the record of counts that _CheckName printed omits it entirely.  Since
+					// the loop returns here, only the first unwitnessed predicate is named.
+					final int errorCode = pc instanceof PossibleAction ? EC.TLC_POSSIBLE_UNWITNESSED
+							: EC.TLC_POSTCONDITION_FALSE;
+					return MP.printError(errorCode,
+							new String[] { pc.getNameOfDefault(), pc.getPred().toString() });
 				}
 			} catch (Exception e) {
-				// tool.isValid(sn) failed to evaluate...
-				return MP.printError(EC.TLC_ASSUMPTION_EVALUATION_ERROR,
-						new String[] { en.toString(), e.getMessage() });
+				return MP.printError(EC.TLC_POSTCONDITION_EVALUATION_ERROR,
+						new String[] { pc.getNameOfDefault(), pc.getPred().toString(), e.getMessage() });
 			}
 		}
 		// The PostCheckAssumption/PostCondition cannot be stated as an ordinary
@@ -3840,14 +3961,6 @@ public abstract class Tool
 					  
 					  if (o instanceof SetEnumValue) {
 						  return (SetEnumValue)o;
-					  } else if (o instanceof WorkerValue) {
-						  // If TLC was started with a -workers N specification, N > 1, o will be a WorkerValue instance
-						  final WorkerValue wv = (WorkerValue)o;
-						  final Object unwrapped = WorkerValue.mux(wv);
-						  
-						  if (unwrapped instanceof SetEnumValue) {
-							  return (SetEnumValue)unwrapped;
-						  }
 					  }
 				  }
 			  }

@@ -27,6 +27,7 @@
 package tlc2.util;
 
 import java.util.HashSet;
+import java.util.Set;
 
 import tlc2.tool.Action;
 import tlc2.tool.ITool;
@@ -83,7 +84,7 @@ public final class SetOfStates {
 	private final void grow(final ITool tool) {
 		final TLCState[] old = states;
 		this.count = 0;
-		this.length = 2 * this.length + 1;
+		this.length = (int) Math.min(2L * this.length + 1, Integer.MAX_VALUE);
 		this.thresh = this.length / 2;
 		this.states = new TLCState[this.length];
 		for (int i = 0; i < old.length; i++) {
@@ -99,7 +100,7 @@ public final class SetOfStates {
 	private final void grow() {
 		final TLCState[] old = states;
 		this.count = 0;
-		this.length = 2 * this.length + 1;
+		this.length = (int) Math.min(2L * this.length + 1, Integer.MAX_VALUE);
 		this.thresh = this.length / 2;
 		this.states = new TLCState[this.length];
 		for (int i = 0; i < old.length; i++) {
@@ -279,5 +280,15 @@ public final class SetOfStates {
 
 	public void resetNext() {
 		iteratorIndex = 0;
+	}
+	
+	public Set<TLCState> toSet() {
+		final HashSet<TLCState> set = new HashSet<>(size());
+		for (int i = 0; i < size(); i++) {
+			set.add(next());
+		}
+		// Always clean-up after ourself!
+		resetNext();
+		return set;
 	}
 }

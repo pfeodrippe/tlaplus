@@ -22,6 +22,7 @@ import java.util.Hashtable;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.BiPredicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.w3c.dom.Document;
@@ -871,10 +872,11 @@ final void addAssumption(TreeNode stn, ExprNode ass, SymbolTable st,
           *****************************************************************/
           for (int j = 0 ; j < curNode.getArity() ; j++) {
             if (curNode.maxLevels[j] < ActionLevel) {
-               errors.addError(ErrorCode.RECURSIVE_OPERATOR_PRIMES_PARAMETER,
+               errors.addMessage(ErrorCode.RECURSIVE_OPERATOR_PRIMES_PARAMETER,
                              curNode.getTreeNode().getLocation(),
-                             "Argument " + (j+1) + " of recursive operator "
-                               + curNode.getName() + " is primed") ;
+                             "Argument %s of recursive operator %s is primed",
+                             (j+1),
+                             curNode.getName());
             } ; // if
            } ; // for j
           maxRecursiveLevel = Math.max(maxRecursiveLevel, curNode.level) ;
@@ -1263,6 +1265,19 @@ final void addAssumption(TreeNode stn, ExprNode ass, SymbolTable st,
     Element ret = doc.createElement("ModuleNode");
     ret.appendChild(appendText(doc, "uniquename", getName().toString()));
 
+    // EXTENDS
+    Element ext = doc.createElement("extends");
+    ret.appendChild(ext);
+    List<String> extendedModuleNames =
+          this.getExtendedModuleSet(false)
+          .stream()
+          .map(m -> m.getName().toString())
+          .sorted()
+          .collect(Collectors.toList());
+    for (String moduleName : extendedModuleNames) {
+      ext.appendChild(appendText(doc, "uniquename", moduleName));
+    }
+
     // constants
     //Element constants = doc.createElement("constants");
     final  OpDeclNode[] consts = getConstantDecls();
@@ -1315,6 +1330,17 @@ final void addAssumption(TreeNode stn, ExprNode ass, SymbolTable st,
     for (int i=0; i<nodes.length; i++) {
 		if (filter.test(nodes[i], this)) {
 			ret.appendChild(nodes[i].export(doc,context, filter));
+		}
+    }
+
+    // Modules syntactically nested inside this module's body, which are not
+    // part of getTopLevel(). Read them from getDefinitions() and not from
+    // getInnerModules(): the latter derives from this module's Context, into
+    // which Context#mergeExtendContext copies the inner modules of every
+    // extended module, so it would claim modules nested in a different file.
+    for (final SemanticNode def : getDefinitions()) {
+		if (def instanceof ModuleNode && filter.test(def, this)) {
+			ret.appendChild(((ModuleNode) def).export(doc, context, filter));
 		}
     }
 

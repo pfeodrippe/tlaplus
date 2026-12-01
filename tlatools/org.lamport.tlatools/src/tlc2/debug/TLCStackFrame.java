@@ -26,7 +26,6 @@
 package tlc2.debug;
 
 import java.net.URI;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -53,6 +52,7 @@ import org.eclipse.lsp4j.debug.Variable;
 
 import tla2sany.parser.SyntaxTreeNode;
 import tla2sany.semantic.ExprOrOpArgNode;
+import tla2sany.semantic.FormalParamNode;
 import tla2sany.semantic.ModuleNode;
 import tla2sany.semantic.NumeralNode;
 import tla2sany.semantic.OpApplNode;
@@ -71,7 +71,6 @@ import tlc2.tool.INextStateFunctor.InvariantViolatedException;
 import tlc2.tool.TLCState;
 import tlc2.tool.impl.SpecProcessor;
 import tlc2.tool.impl.Tool;
-import tlc2.tool.impl.WorkerValue;
 import tlc2.util.Context;
 import tlc2.value.IValue;
 import tlc2.value.impl.LazyValue;
@@ -195,14 +194,17 @@ public class TLCStackFrame extends StackFrame {
 		this(parent, node, ctxt, tool, null);
 	}
 
-	protected Variable getStateAsVariable(final IValue value, String varName) {
-		final Variable variable = getVariable(value, UniqueString.of(varName));
+	protected DebugTLCVariable getStateAsVariable(final IValue value, String varName) {
+		final DebugTLCVariable variable = getVariable(value, UniqueString.of(varName));
 		// Because we convert the TLCState (getT) to a RecordValue to re-use the
 		// getVariable(..) implementation, the type (shown when hovering over the
 		// variable in the debugger's variable view) would be RecordValue. This would be
 		// bogus and is, thus, corrected to TLCState here.
 		//TODO: Is it useful to report the level, action, ... here?
 		variable.setType("State");
+		
+		variable.setVscodeVariableMenuContext("state");
+
 		return variable;
 	}
 
@@ -221,7 +223,7 @@ public class TLCStackFrame extends StackFrame {
 		return getVariable(value, UniqueString.of(varName));
 	}
 	
-	protected Variable getVariable(final IValue value, UniqueString varName) {
+	protected DebugTLCVariable getVariable(final IValue value, UniqueString varName) {
 		DebugTLCVariable variable = (DebugTLCVariable) value.toTLCVariable(new DebugTLCVariable(varName), rnd);
 		nestedVariables.put(variable.getVariablesReference(), variable);
 		return variable;
@@ -302,7 +304,7 @@ public class TLCStackFrame extends StackFrame {
 			if (ctxtId == vr) {
 				Context c = this.ctxt;
 				while (c.hasNext()) {
-					Object val = WorkerValue.mux(c.getValue());
+					Object val = c.getValue();
 					if (val instanceof LazyValue) {
 						// unlazy/eval LazyValues
 						val = unlazy((LazyValue) c.getValue());
@@ -317,7 +319,7 @@ public class TLCStackFrame extends StackFrame {
 					} else if (val instanceof RuntimeException) {
 						final Variable variable = new Variable();
 						variable.setName(c.getName().getName().toString());
-						variable.setValue(WorkerValue.mux(c.getValue()).toString());
+						variable.setValue(c.getValue().toString());
 						final RuntimeException re = (RuntimeException) val;
 						variable.setType(re.getMessage());
 						vars.add(variable);
@@ -355,7 +357,7 @@ public class TLCStackFrame extends StackFrame {
 					// view by modules. In other words, constants get moved up by one level in the
 					// variable view iff there is only one module.
 					e.getValue().entrySet().stream()
-							.map(c -> getVariable((Value) WorkerValue.mux(c.getValue()), c.getKey().getName()))
+							.map(c -> getVariable((Value) c.getValue(), c.getKey().getName()))
 							.forEach(var -> vars.add(var));
 				} else {
 					final ModuleNode module = e.getKey();
@@ -376,7 +378,7 @@ public class TLCStackFrame extends StackFrame {
 					final Set<Entry<OpDefOrDeclNode,Object>> entrySet = e.getValue().entrySet();
 					for (Entry<OpDefOrDeclNode, Object> entry : entrySet) {
 						final OpDefOrDeclNode oddn = entry.getKey();
-						final Object value = WorkerValue.mux(entry.getValue());
+						final Object value = entry.getValue();
 						if (oddn instanceof OpDefNode) {
 							final OpDefNode odn = (OpDefNode) oddn;
 							l.add((DebugTLCVariable) ((Value) value)
@@ -494,9 +496,12 @@ public class TLCStackFrame extends StackFrame {
 		final EvaluateResponse er = new EvaluateResponse();
 		try {
 			final URI u = URI.create(ea.getExpression());
-			// Unfortunately, we have to manually strip the extension because the lookup
-			// later is going to be on the module, not the file name.
-			final String moduleName = Paths.get(u.getPath()).getFileName().toString().replaceAll(".tla$", "");
+			// Extract the file name from the URI path using string operations rather
+			// than Paths.get(), which throws InvalidPathException on Windows for URI
+			// paths like "/D:/a/..." (the colon is invalid in a Windows path segment).
+			final String uriPath = u.getPath();
+			final String fileName = uriPath.substring(uriPath.lastIndexOf('/') + 1);
+			final String moduleName = fileName.replaceAll("\\.tla$", "");
 
 			final Location location = Location.parseCoordinates(moduleName, u.getFragment());
 			final LinkedList<SemanticNode> path = tool.getModule(location.source()).pathTo(location);
@@ -525,37 +530,6 @@ public class TLCStackFrame extends StackFrame {
 	
 	protected TLCState getT() {
 		return TLCState.Empty;
-	}
-
-	public EvaluateResponse getWatchWithFallback(final String name) {
-		if (name == null) {
-			return new EvaluateResponse();
-		} 
-		final ModuleNode module = tool.getSpecProcessor().getRootModule();
-		final OpDefNode opDef = module.getOpDef(name);
-		if (opDef == null) {
-			final EvaluateResponse er = new EvaluateResponse();
-			er.setResult(name);
-			return er;
-		}
-		return getWatch(opDef);
-	}
-
-	public EvaluateResponse getWatch(final String name) {
-		if (name == null) {
-			return new EvaluateResponse();
-		} 
-		
-		// 1) Try to resolve the name to an existing expression.
-		final ModuleNode module = tool.getSpecProcessor().getRootModule();
-
-		// 2) Expression doesn't exist. Check if name is an ad-hoc expression.
-		OpDefNode odn = module.getOpDef(name);
-		if (odn == null) {
-			odn = TLCDebuggerExpression.process(tool.getSpecProcessor(), module, name);
-		}
-
-		return getWatch(odn);
 	}
 
 	public EvaluateResponse getWatch(final OpDefNode odn) {
@@ -588,7 +562,7 @@ public class TLCStackFrame extends StackFrame {
 			return tool.eval(() -> {
 				return lv.eval(tool);
 			});
-		} catch (TLCRuntimeException | EvalException | FingerprintException e) {
+		} catch (TLCRuntimeException | EvalException | FingerprintException | NullPointerException e) {
 			return fallback == null ? e : fallback;
 		}
 	}
@@ -760,8 +734,65 @@ public class TLCStackFrame extends StackFrame {
 		debugger.notify();
 		return CompletableFuture.completedFuture(null);
 	}
+	
+	public CompletableFuture<Void> gotoState(TLCDebugger debugger, int id) {
+		debugger.setGranularity(Granularity.Formula);
+		debugger.notify();
+		return CompletableFuture.completedFuture(null);
+	}
 
 	public boolean handle(final TLCDebugger debugger) {
 		return false;
+	}
+
+	public EvaluateResponse evaluate(String expression) {
+		if (expression == null) {
+			return new EvaluateResponse();
+		}
+		try {
+			final SpecProcessor proc = tool.getSpecProcessor();
+
+			// Parse the expression.
+			final OpDefNode expr = TLCDebuggerExpression.process(proc, proc.getRootModule(), this.node.getLocation(),
+					expression);
+			if (expr == null) {
+				final EvaluateResponse er = new EvaluateResponse();
+				er.setResult(expression);
+				return er;
+			}
+
+			Context ctxt = getEvaluateContext();
+
+			// Resolve any formal parameters of the expression.
+			for (FormalParamNode p : expr.getParams()) {
+				ctxt = ctxt.cons(p, getContext().lookup(sn -> sn.getName().equals(p.getName())));
+			}
+
+			// Evaluate the expression.
+			final IValue eval = evaluate(expr.getBody(), ctxt);
+
+			// Convert the result to a DAP Variable.
+			final Variable variable = getVariable(eval, expr.getName());
+			final EvaluateResponse er = new EvaluateResponse();
+			er.setResult(variable.getValue());
+			er.setVariablesReference(variable.getVariablesReference());
+			return er;
+		} catch (Exception e) {
+			final Variable variable = getVariable(new StringValue(e.getMessage() == null ? "" : e.getMessage()), expression);
+			final EvaluateResponse er = new EvaluateResponse();
+			er.setResult(variable.getValue());
+			er.setVariablesReference(variable.getVariablesReference());
+			return er;
+		}
+	}
+
+	protected IValue evaluate(SemanticNode expr, Context ctxt) throws Exception {
+		return tool.eval(() -> {
+			return tool.noDebug().eval(expr, ctxt);
+		});
+	}
+	
+	protected Context getEvaluateContext() {
+		return ctxt;
 	}
 }

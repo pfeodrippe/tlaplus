@@ -765,7 +765,7 @@ public class OpDefNode extends OpDefOrDeclNode
     //   since a module instance node should not be under an OpApplNode
     if (this.getKind() == ModuleInstanceKind) {
       // Would have already been caught by "incomplete name" error.
-      errors.addError(
+      errors.addMessage(
         ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
         loc,
         "Module instance identifier where operator should be."
@@ -778,37 +778,44 @@ public class OpDefNode extends OpDefOrDeclNode
         for ( int i = 0; i < args.length; i++ ) {
           if (args[i] instanceof OpArgNode) {
             // Another duplicate arity check.
-            errors.addError(
+            errors.addMessage(
               ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
               loc,
-              "Illegal expression used as argument " + (i+1)
-              + " to operator '" + this.getName() + "'."
+              "Illegal expression used as argument %s to operator '%s'.",
+              (i+1),
+              this.getName()
             );
             result = false;
           }
         }
       }
       else  {// null arg vector; supposedly cannot happen
-        throw errors.addError(ErrorCode.INTERNAL_ERROR,
-                        loc, "Internal error: null args vector for operator '" +
-                        this.getName() + "' that should take variable number of args.");
+        throw errors.addMessage(ErrorCode.INTERNAL_ERROR,
+                        loc,
+                        "Internal error: null args vector for operator '%s' that should take "
+                            + "variable number of args.",
+                        this.getName());
       }
     }
     else {
       // It is an operator with a fixed number of params (possibly zero)
       if (args == null | params == null) { // args vector should never be null
-        throw errors.addError(ErrorCode.INTERNAL_ERROR,
-                        loc, "Internal error: Null args or params vector for operator '" +
-                        this.getName() + "'.");
+        throw errors.addMessage(ErrorCode.INTERNAL_ERROR,
+                        loc,
+                        "Internal error: Null args or params vector for operator '%s'.",
+                        this.getName());
       }
       else { // Normal case: params != null & args != null
         // if the number of args does not match the number of params
         if (params.length != args.length) {
           // Another duplicate arity check.
-          errors.addError(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
-                          loc, "Wrong number of arguments (" + args.length +
-                          ") given to operator '" + this.getName() + "', \nwhich requires " +
-                          params.length + " arguments.");
+          errors.addMessage(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
+                          loc,
+                          "Wrong number of arguments (%s) given to operator '%s', \n"
+                              + "which requires %s arguments.",
+                          args.length,
+                          this.getName(),
+                          params.length);
           result = false;
         }
         else {
@@ -821,10 +828,11 @@ public class OpDefNode extends OpDefOrDeclNode
             for ( int i = 0; i < params.length; i++ ) {
               if (args[i] instanceof OpArgNode) {
                 // Another duplicate arity check.
-                errors.addError(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
-                                loc, "Non-expression used as argument number " + (i + 1)
-                                + " to BuiltIn operator '"
-                                + this.getName() + "'.");
+                errors.addMessage(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
+                                loc,
+                                "Non-expression used as argument number %s to BuiltIn operator '%s'.",
+                                (i + 1),
+                                this.getName());
                 result = false;
               }
             }
@@ -836,30 +844,36 @@ public class OpDefNode extends OpDefOrDeclNode
               if (params[i].getArity() == 0) {
                 if (args[i] instanceof OpArgNode) {
                   // Another duplicate arity check.
-                  errors.addError(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
-                                  loc, "Operator used in argument number " + (i+1)
-                                  + " has incorrect number of arguments.");
+                  errors.addMessage(ErrorCode.SUSPECTED_UNREACHABLE_CHECK,
+                                  loc,
+                                  "Operator used in argument number %s has incorrect number of arguments.",
+                                  (i+1));
                   result = false;
                 }
               }
               else if (params[i].getArity() > 0) {
                 // OpArgNode of correct arity must be passed in this arg position
                 if (! matchingOpArgOperand(args[i],i)) {
-                  errors.addError(ErrorCode.HIGHER_ORDER_OPERATOR_ARGUMENT_HAS_INCORRECT_ARITY,
-                                  loc, "Argument number " + (i+1) + " to operator '"
-                                  + this.getName() + "' \nshould be a " + params[i].getArity()
-                                  + "-parameter operator.");
+                  errors.addMessage(ErrorCode.HIGHER_ORDER_OPERATOR_ARGUMENT_HAS_INCORRECT_ARITY,
+                                  loc,
+                                  "Argument number %s to operator '%s' \n"
+                                      + "should be a %s-parameter operator.",
+                                  (i+1),
+                                  this.getName(),
+                                  params[i].getArity());
                   result = false;
                 }
               } else { // if params[i].getArity() < 0
-                errors.addError(ErrorCode.INTERNAL_ERROR, loc,
-                                "Internal error: Operator '" + this.getName() +
-                                "' indicates that it requires \na negative number of arguments.");
+                errors.addMessage(ErrorCode.INTERNAL_ERROR,
+                                loc,
+                                "Internal error: Operator '%s' indicates that it requires \n"
+                                    + "a negative number of arguments.",
+                                this.getName());
               }
             } // end for
           }
           else {
-            throw errors.addError(ErrorCode.INTERNAL_ERROR, Location.nullLoc,
+            throw errors.addMessage(ErrorCode.INTERNAL_ERROR, Location.nullLoc,
                             "Internal error: operator neither BuiltIn nor UserDefined" +
                             " \nin call to OpDefNode.match()");
           }
@@ -1503,24 +1517,41 @@ public class OpDefNode extends OpDefOrDeclNode
         ret = doc.createElement("UserDefinedOpKind");
         ret.appendChild(appendText(doc,"uniquename",getName().toString()));
         ret.appendChild(appendText(doc,"arity",Integer.toString(getArity())));
-		if (getPreComments().length > 0) {
-			ret.appendChild(appendCDATA(doc, "pre-comments", Arrays.stream(getPreComments()).filter(Objects::nonNull)
-					// Do not trim to preserve indentation of comments.
-					.map(String::stripTrailing).filter(s -> !s.isEmpty())
-					.collect(Collectors.joining(System.lineSeparator()))));
-		}
+        ret.appendChild(appendElement(doc, "originalOperator", this.getSource().export(doc, context, filter)));
+        ret.appendChild(appendElement(doc, "originallyDefinedInModule", this.getOriginallyDefinedInModuleNode().export(doc, context, filter)));
         ret.appendChild(appendElement(doc,"body",body.export(doc,context, filter)));
+        final Element arguments = doc.createElement("params");
+        ret.appendChild(arguments);
         if (params != null) {
-          Element arguments = doc.createElement("params");
           for (int i=0; i<params.length; i++) {
             Element lp = doc.createElement("leibnizparam");
             lp.appendChild(params[i].export(doc,context, filter));
             if (isLeibnizArg != null && isLeibnizArg[i]) lp.appendChild(doc.createElement("leibniz"));
             arguments.appendChild(lp);
           }
-          ret.appendChild(arguments);
-      }
-        if (inRecursive) ret.appendChild(doc.createElement("recursive"));
+        }
+
+        if (getPreComments().length > 0) {
+          ret.appendChild(appendCDATA(doc, "pre-comments", Arrays.stream(getPreComments()).filter(Objects::nonNull)
+              // Do not trim to preserve indentation of comments.
+              .map(String::stripTrailing).filter(s -> !s.isEmpty())
+              // Use "\n" rather than System.lineSeparator(): XML 1.0 §2.11
+              // normalizes line endings to LF, so \r\n would not survive a
+              // round-trip through a conformant XML parser.
+              .collect(Collectors.joining("\n"))));
+        }
+
+        if (inRecursive) {
+          ret.appendChild(doc.createElement("recursive"));
+        }
+
+        if (recursiveSection >= 0) {
+          ret.appendChild(appendText(doc, "recursiveSection", Integer.toString(recursiveSection)));
+        }
+
+        if (this.isLocal()) {
+          ret.appendChild(doc.createElement("local"));
+        }
       break;
       case BuiltInKind:
         ret = doc.createElement("BuiltInKind");
@@ -1540,6 +1571,9 @@ public class OpDefNode extends OpDefOrDeclNode
       case ModuleInstanceKind:
         ret = doc.createElement("ModuleInstanceKind");
         ret.appendChild(appendText(doc,"uniquename",getName().toString()));
+        if (this.isLocal()) {
+          ret.appendChild(doc.createElement("local"));
+        }
         break;
       default: throw new IllegalArgumentException("unsupported kind: " + getKind() + " in xml export");
     }

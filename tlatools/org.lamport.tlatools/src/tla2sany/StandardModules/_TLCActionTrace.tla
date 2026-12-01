@@ -18,7 +18,7 @@ LOCAL _next ==
         ToDisjunct(i, r) == "\\/ " \o ToString(i) \o " = _idx /\\ " \o Signature(r) \o "\n"
     IN FoldSet(LAMBDA a, acc: acc \o ToDisjunct(a[1][1], a[2]), "", CounterExample.action)
 
-LOCAL _TLCTraceFile == "TLCActionTrace.tla"
+CONSTANT _TLCTraceFile
 
 LOCAL _TLCTraceModule ==
 	LET ModuleName == ReplaceFirstSubSeq("", ".tla", _TLCTraceFile) 
@@ -33,8 +33,8 @@ LOCAL _TLCTraceModule ==
     "_next(LET T == INSTANCE TLC IN T!TLCGet(\"level\"))\n" \o
     "\n===="
 
-LOCAL _TLCTrace ==
-    IF CounterExample.action = {} THEN TRUE ELSE
+_TLCTrace ==
+    IF CounterExample.action = {} \/ ("console" \in DOMAIN CounterExample /\ CounterExample["console"] = FALSE) THEN TRUE ELSE
         /\ Serialize(_TLCTraceModule,
     			_TLCTraceFile,
     			[

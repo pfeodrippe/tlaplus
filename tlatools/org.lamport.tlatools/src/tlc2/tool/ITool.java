@@ -261,7 +261,7 @@ public interface ITool extends TraceApp, OpDefEvaluator {
 
 	SemanticNode getViewSpec();
 
-	ExprNode[] getPostConditionSpecs();
+	Action[] getPostConditionSpecs();
 
 	OpDefNode getCounterExampleDef();
 
@@ -295,6 +295,10 @@ public interface ITool extends TraceApp, OpDefEvaluator {
 			return TLCGlobals.simulator.getTool();
 		}
 		return this;
+	}
+	
+	default boolean isDebugger() {
+		return false;
 	}
 
 	default ITool noDebug() {

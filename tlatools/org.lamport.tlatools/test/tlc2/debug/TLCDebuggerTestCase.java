@@ -55,10 +55,12 @@ import org.eclipse.lsp4j.debug.ContinueArguments;
 import org.eclipse.lsp4j.debug.EvaluateArguments;
 import org.eclipse.lsp4j.debug.EvaluateArgumentsContext;
 import org.eclipse.lsp4j.debug.EvaluateResponse;
+import org.eclipse.lsp4j.debug.ExceptionFilterOptions;
 import org.eclipse.lsp4j.debug.NextArguments;
 import org.eclipse.lsp4j.debug.ReverseContinueArguments;
 import org.eclipse.lsp4j.debug.Scope;
 import org.eclipse.lsp4j.debug.SetBreakpointsArguments;
+import org.eclipse.lsp4j.debug.SetExceptionBreakpointsArguments;
 import org.eclipse.lsp4j.debug.Source;
 import org.eclipse.lsp4j.debug.SourceBreakpoint;
 import org.eclipse.lsp4j.debug.StackFrame;
@@ -395,7 +397,7 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			assertTrue(trace.size() > 0);
 						
 			// Assert that the last state is an initial state.
-			assertTrue(trace.get(trace.size() - 1).getName().startsWith("1: "));
+			assertTrue(trace.get(trace.size() - 1).getName().matches("0*1: .*"));
 			
 			// Reverse the trace to traverse from initial to end in the following loops
 			Collections.reverse(trace);
@@ -403,7 +405,8 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			// Assert that the variables' numbers in trace are strictly monotonic for all
 			// but the last state.
 			for (int i = 0; i < trace.size() - 1; i++) {
-				assertTrue(trace.get(i).getName().startsWith(Integer.toString(i + 1) + ":"));
+			    final String regex = "0*" + (i + 1) + ":.*";
+			    assertTrue(trace.get(i).getName().matches(regex));
 			}
 
 			// Assert TLCState#allAssigned for all but the last state.
@@ -423,15 +426,29 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 		}
 	}
 
-	protected static void assertTLCSuccessorFrame(final StackFrame stackFrame, final int beginLine, final int beginColumn,
+	protected static void assertTLCInitStatesFrame(final StackFrame stackFrame, final int beginLine, final int beginColumn,
+			final int endLine, final int endColumn, String spec, final Context expectedContext,
+			final int expectedSuccessors) {
+		assertTLCFrame(stackFrame, beginLine, endLine, spec, expectedContext);
+		assertEquals(beginColumn, stackFrame.getColumn());
+		assertEquals(endColumn + 1, (int) stackFrame.getEndColumn());
+
+		assertTrue(stackFrame instanceof TLCInitStatesStackFrame);
+		
+		// TODO assert initials like in assertTLCNextStatesFrame.
+	}
+
+	protected static void assertTLCNextStatesFrame(final StackFrame stackFrame, final int beginLine, final int beginColumn,
 			final int endLine, final int endColumn, String spec, final Context expectedContext,
 			final int expectedSuccessors, final OpDeclNode... unassigned) {
 		assertTLCStateFrame(stackFrame, beginLine, endLine, spec, expectedContext, unassigned);
 		assertEquals(beginColumn, stackFrame.getColumn());
 		assertEquals(endColumn + 1, (int) stackFrame.getEndColumn());
 
-		assertTrue(stackFrame instanceof TLCSuccessorsStackFrame);
-		final TLCSuccessorsStackFrame succframe = (TLCSuccessorsStackFrame) stackFrame;
+		assertTrue(stackFrame instanceof TLCNextStatesStackFrame);
+		final TLCNextStatesStackFrame succframe = (TLCNextStatesStackFrame) stackFrame;
+		
+		assertEquals(expectedSuccessors, succframe.getSuccessors().size());
 
 		if (!succframe.getSuccessors().isEmpty()) {
 			final Scope succs = Arrays.asList(succframe.getScopes()).stream().filter(s -> s.getName().equals("Successors"))
@@ -454,7 +471,20 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			assertTrue(o.isEmpty());
 		}
 	}
-	
+
+	protected static void assertTLCSyntheticStateStackFrame(final StackFrame stackFrame, final int beginLine,
+			final int beginColumn, final int endLine, final int endColumn, String spec, Context c,
+			final int expectedLevel) {
+		assertTLCStateFrame(stackFrame, beginLine, endLine, spec, c);
+		assertEquals(beginColumn, stackFrame.getColumn());
+		assertEquals(endColumn + 1, (int) stackFrame.getEndColumn());
+		assertTrue(stackFrame instanceof TLCSyntheticStateStackFrame);
+		final TLCSyntheticStateStackFrame f = (TLCSyntheticStateStackFrame) stackFrame;
+
+		assertEquals(expectedLevel, f.state.getLevel());
+		assertTrue(f.state.allAssigned());
+	}
+
 	private static void assertStateVars(TLCStateStackFrame frame, final TLCState st) {
 		final Map<Integer, DebugTLCVariable> old = new HashMap<>(frame.nestedVariables);
 		try {
@@ -596,9 +626,18 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			// Set new breakpoint.
 			return setBreakpoints(rootModule, line);
 		}
+		public Breakpoint[] replaceAllBreakpointsWith(final String rootModule, int line, String expr) throws Exception {
+			unsetBreakpoints();
+			// Set new breakpoint.
+			return setBreakpoints(rootModule, line, expr);
+		}
 		
 		public Breakpoint[] setBreakpoints(final String rootModule, int line) throws Exception {
 			return setBreakpoints(createBreakpointArgument(rootModule, line)).get().getBreakpoints();
+		}
+
+		public Breakpoint[] setBreakpoints(final String rootModule, int line, final String expr) throws Exception {
+			return setBreakpoints(createBreakpointArgument(rootModule, line, expr)).get().getBreakpoints();
 		}
 
 		public void unsetBreakpoints() {
@@ -610,6 +649,37 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 				args.setSource(source);
 				setBreakpoints(args);
 			});
+			
+			final SetExceptionBreakpointsArguments args = new SetExceptionBreakpointsArguments();
+			
+			final ExceptionFilterOptions[] filterOptions = new ExceptionFilterOptions[2];
+			filterOptions[0] = new ExceptionFilterOptions();
+			filterOptions[0].setFilterId("InvariantBreakpointsFilter");
+			filterOptions[1] = new ExceptionFilterOptions();
+			filterOptions[1].setFilterId("ExceptionBreakpointsFilter");
+			args.setFilterOptions(filterOptions);
+
+			setExceptionBreakpoints(args);
+		}
+
+		public void setSpecBreakpoint() {
+			setSpecBreakpoint(null);
+		}
+
+		public void setSpecBreakpoint(final String condition) {
+			final SetExceptionBreakpointsArguments args = new SetExceptionBreakpointsArguments();
+
+			final ExceptionFilterOptions[] filterOptions = new ExceptionFilterOptions[3];
+			filterOptions[0] = new ExceptionFilterOptions();
+			filterOptions[0].setFilterId("InvariantBreakpointsFilter");
+			filterOptions[1] = new ExceptionFilterOptions();
+			filterOptions[1].setFilterId("ExceptionBreakpointsFilter");
+			filterOptions[2] = new ExceptionFilterOptions();
+			filterOptions[2].setFilterId("SpecBreakpointsFilter");
+			filterOptions[2].setCondition(condition);
+			args.setFilterOptions(filterOptions);
+
+			setExceptionBreakpoints(args);
 		}
 
 		public StackFrame[] stackTrace() throws Exception {
@@ -661,6 +731,14 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			return stackTrace();
 		}
 
+		public StackFrame[] continue_(final int steps) throws Exception {
+			// Convenience methods
+			for (int i = 0; i < steps; i++) {
+				continue_(new ContinueArguments()).whenComplete((a, b) -> phase.arriveAndAwaitAdvance());
+			}
+			return stackTrace();
+		}
+
 		public StackFrame[] reverseContinue() throws Exception {
 			// Convenience methods
 			reverseContinue(new ReverseContinueArguments()).whenComplete((a, b) -> phase.arriveAndAwaitAdvance());
@@ -672,7 +750,8 @@ public abstract class TLCDebuggerTestCase extends ModelCheckerTestCase implement
 			final EvaluateArguments args = new EvaluateArguments();
 			args.setContext(EvaluateArgumentsContext.HOVER);
 			// Resolve module to absolute path required by URI.
-			final URI uri = new URI("tlaplus", "", Paths.get(module).toAbsolutePath().toString(), symbol,
+			// Use toUri().getPath() to get a URI-compatible path (forward slashes, leading /).
+			final URI uri = new URI("tlaplus", "", Paths.get(module).toAbsolutePath().toUri().getPath(), symbol,
 					String.format("%s %s %s %s", beginLine, beginColumn, endLine, endColumn));
 			args.setExpression(uri.toASCIIString());
 			args.setFrameId(this.stack.peek().getId()); // Just use the id of the topmost frame.

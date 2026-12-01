@@ -44,6 +44,7 @@ import tlc2.util.ObjLongTable;
 import tlc2.util.Vect;
 import tlc2.value.ValueConstants;
 import tlc2.value.impl.EvaluatingValue;
+import tlc2.tool.coverage.CostModel;
 import tlc2.value.impl.LazyValue;
 import tlc2.value.impl.ModelValue;
 import util.Assert;
@@ -136,6 +137,45 @@ abstract class Spec
     /* Return the variable if expr is a primed state variable. Otherwise, null. */
     public final SymbolNode getPrimedVar(SemanticNode expr, Context c, boolean cutoff)
     {
+        if (expr instanceof SubstInNode)
+        {
+            SubstInNode expr1 = (SubstInNode) expr;
+            Subst[] subs = expr1.getSubsts();
+            Context c1 = c;
+            for (int i = 0; i < subs.length; i++) {
+                Subst sub = subs[i];
+                c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, toolId));
+            }
+            return this.getPrimedVar(expr1.getBody(), c1, cutoff);
+        }
+        if (expr instanceof APSubstInNode)
+        {
+            APSubstInNode expr1 = (APSubstInNode) expr;
+            Subst[] subs = expr1.getSubsts();
+            Context c1 = c;
+            for (int i = 0; i < subs.length; i++) {
+                Subst sub = subs[i];
+                c1 = c1.cons(sub.getOp(), this.getVal(sub.getExpr(), c, false, toolId));
+            }
+            return this.getPrimedVar(expr1.getBody(), c1, cutoff);
+        }
+        if (expr instanceof LetInNode)
+        {
+            LetInNode expr1 = (LetInNode) expr;
+            OpDefNode[] letDefs = expr1.getLets();
+            Context c1 = c;
+            for (int i = 0; i < letDefs.length; i++) {
+                OpDefNode opDef = letDefs[i];
+                if (opDef.getArity() == 0) {
+                    c1 = c1.cons(opDef, new LazyValue(opDef.getBody(), c1, CostModel.DO_NOT_RECORD));
+                }
+            }
+            return this.getPrimedVar(expr1.getBody(), c1, cutoff);
+        }
+        if (expr instanceof LabelNode)
+        {
+            return this.getPrimedVar(((LabelNode) expr).getBody(), c, cutoff);
+        }
         if (expr instanceof OpApplNode)
         {
             OpApplNode expr1 = (OpApplNode) expr;
@@ -203,8 +243,17 @@ abstract class Spec
     public final SemanticNode getViewSpec()
     {
         String name = this.config.getView();
-        if (name.length() == 0)
-            return null;
+        if (name.length() == 0) {
+            final OpDefNode paramView = specProcessor.getSpecObj().getView();
+            if (paramView == null) {
+                return null;
+            }
+            if (paramView.getArity() != 0) {
+                Assert.fail(EC.TLC_CONFIG_ID_REQUIRES_NO_ARG,
+                        new String[] { "view function", paramView.getName().toString() });
+            }
+            return paramView.getBody();
+        }
 
         Object view = this.defns.get(name);
         if (view == null)
@@ -256,13 +305,14 @@ abstract class Spec
         return def.getBody();
     }
 
-    public final ExprNode[] getPostConditionSpecs()
+    public final Action[] getPostConditionSpecs()
     {
-    	final List<ExprNode> res = this.specProcessor.getPostConditionSpecs();
-    	
-        String name = this.config.getPostCondition();
-        if (name.length() != 0)
-        {        	
+    	final List<Action> res = this.specProcessor.getPostConditionSpecs();
+
+        final Vect postConditions = this.config.getPostConditions();
+        for (int i = 0; i < postConditions.size(); i++)
+        {
+            final String name = (String) postConditions.elementAt(i);
         	Object type = this.defns.get(name);
         	if (type == null)
         	{
@@ -278,10 +328,10 @@ abstract class Spec
         		Assert.fail(EC.TLC_CONFIG_ID_REQUIRES_NO_ARG, new String[] { "post condition", name });
         		
         	}
-        	res.add(def.getBody());
+        	res.add(new Action(def.getBody(), Context.Empty, name));
         }
-        
-        return res.toArray(ExprNode[]::new);
+
+        return res.toArray(Action[]::new);
     }
 
     public final OpDefNode getCounterExampleDef()

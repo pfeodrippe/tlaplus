@@ -47,11 +47,11 @@
 	<distributionManagement>
 		<snapshotRepository>
 			<id>ossrh</id>
-			<url>https://oss.sonatype.org/content/repositories/snapshots</url>
+			<url>https://central.sonatype.com/repository/maven-snapshots/</url>
 		</snapshotRepository>
 		<repository>
 			<id>ossrh</id>
-			<url>https://oss.sonatype.org/service/local/staging/deploy/maven2</url>
+			<url>https://central.sonatype.com/repository/maven-releases/</url>
 		</repository>
 	</distributionManagement>
 
@@ -59,7 +59,7 @@
 		<dependency>
 			<groupId>com.sun.mail</groupId>
 			<artifactId>mailapi</artifactId>
-			<version>1.6.3</version>
+			<version>1.6.8</version>
 		</dependency>
 		<dependency>
 			<groupId>junit</groupId>
