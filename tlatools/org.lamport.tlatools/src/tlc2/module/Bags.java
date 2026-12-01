@@ -38,6 +38,25 @@ public class Bags implements ValueConstants
         Assert.check(TLARegistry.put("SqSubseteq", "\\sqsubseteq") == null, EC.TLC_REGISTRY_INIT_ERROR, "SqSubseteq");
     }
 
+    private static int addCounts(final int n1, final int n2)
+    {
+        try
+        {
+            return Math.addExact(n1, n2);
+        } catch (ArithmeticException e)
+        {
+            throw new EvalException(EC.TLC_MODULE_OVERFLOW, n1 + "+" + n2);
+        }
+    }
+
+    // Workers may share b, and another worker may sort it while this one reads
+    // its domain and values, so read them only of a snapshot.
+    private static FcnRcdValue toFcnRcd(final Value b)
+    {
+        final FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        return fcn == null ? null : fcn.snapshot();
+    }
+
     public static Value EmptyBag()
     {
         return FcnRcdValue.EmptyFcn;
@@ -45,7 +64,7 @@ public class Bags implements ValueConstants
 
     public static IBoolValue IsABag(final Value b)
     {
-        final FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        final FcnRcdValue fcn = toFcnRcd(b);
         if (fcn == null)
         {
         	// MAK 02/23/2018 Changed to return ValFalse instead of exception when Value is not a bag.
@@ -66,7 +85,7 @@ public class Bags implements ValueConstants
 
     public static IntValue BagCardinality(Value b)
     {
-        FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        FcnRcdValue fcn = toFcnRcd(b);
         if (fcn == null)
         {
             throw new EvalException(EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE, new String[] { "BagCardinality",
@@ -81,7 +100,7 @@ public class Bags implements ValueConstants
                 int cnt = ((IntValue) vals[i]).val;
                 if (cnt > 0)
                 {
-                    num += ((IntValue) vals[i]).val;
+                    num = addCounts(num, cnt);
                 } else
                 {
                     throw new EvalException(EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE, new String[] { "BagCardinality", "a bag",
@@ -98,7 +117,7 @@ public class Bags implements ValueConstants
 
     public static IBoolValue BagIn(final Value e, final Value b)
     {
-        final FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        final FcnRcdValue fcn = toFcnRcd(b);
         final Value[] values = fcn.values;
         final Value[] domain = fcn.getDomainAsValues();
         for (int i = 0; i < domain.length; i++)
@@ -118,7 +137,7 @@ public class Bags implements ValueConstants
 
     public static IntValue CopiesIn(final Value e, final Value b)
     {
-        final FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        final FcnRcdValue fcn = toFcnRcd(b);
         final Value[] values = fcn.values;
         final Value[] domain = fcn.getDomainAsValues();
         for (int i = 0; i < domain.length; i++)
@@ -138,8 +157,8 @@ public class Bags implements ValueConstants
 
     public static Value BagCup(Value b1, Value b2)
     {
-        FcnRcdValue fcn1 = (FcnRcdValue) b1.toFcnRcd();
-        FcnRcdValue fcn2 = (FcnRcdValue) b2.toFcnRcd();
+        FcnRcdValue fcn1 = toFcnRcd(b1);
+        FcnRcdValue fcn2 = toFcnRcd(b2);
         if (!IsABag(fcn1).getVal())
         {
             throw new EvalException(EC.TLC_MODULE_ARGUMENT_ERROR, new String[] { "first", "(+)", "bag",
@@ -170,7 +189,7 @@ public class Bags implements ValueConstants
                 {
                     int v1 = ((IntValue) values1[j]).val;
                     int v2 = ((IntValue) values2[i]).val;
-                    vVec.setElementAt(IntValue.gen(v1 + v2), j);
+                    vVec.setElementAt(IntValue.gen(addCounts(v1, v2)), j);
                     found = true;
                     break;
                 }
@@ -193,8 +212,8 @@ public class Bags implements ValueConstants
 
     public static Value BagDiff(Value b1, Value b2)
     {
-        FcnRcdValue fcn1 = (FcnRcdValue) b1.toFcnRcd();
-        FcnRcdValue fcn2 = (FcnRcdValue) b2.toFcnRcd();
+        FcnRcdValue fcn1 = toFcnRcd(b1);
+        FcnRcdValue fcn2 = toFcnRcd(b2);
         if (fcn1 == null)
         {
             throw new EvalException(EC.TLC_MODULE_ARGUMENT_ERROR, new String[] { "first", "(-)", "bag",
@@ -264,7 +283,7 @@ public class Bags implements ValueConstants
         }
         ValueVec dVec = new ValueVec();
         ValueVec vVec = new ValueVec();
-        FcnRcdValue fcn = (FcnRcdValue) elems.elementAt(0).toFcnRcd();
+        FcnRcdValue fcn = toFcnRcd(elems.elementAt(0));
         if (fcn == null)
         {
             throw new EvalException(EC.TLC_MODULE_BAG_UNION1, Values.ppr(s.toString()));
@@ -278,7 +297,7 @@ public class Bags implements ValueConstants
         }
         for (int i = 1; i < sz; i++)
         {
-            fcn = (FcnRcdValue) elems.elementAt(i).toFcnRcd();
+            fcn = toFcnRcd(elems.elementAt(i));
             if (fcn == null)
             {
 
@@ -295,7 +314,7 @@ public class Bags implements ValueConstants
                     {
                         int v1 = ((IntValue) vVec.elementAt(k)).val;
                         int v2 = ((IntValue) values[j]).val;
-                        vVec.setElementAt(IntValue.gen(v1 + v2), k);
+                        vVec.setElementAt(IntValue.gen(addCounts(v1, v2)), k);
                         found = true;
                         break;
                     }
@@ -319,8 +338,8 @@ public class Bags implements ValueConstants
 
     public static IBoolValue SqSubseteq(Value b1, Value b2)
     {
-        FcnRcdValue fcn1 = (FcnRcdValue) b1.toFcnRcd();
-        FcnRcdValue fcn2 = (FcnRcdValue) b2.toFcnRcd();
+        FcnRcdValue fcn1 = toFcnRcd(b1);
+        FcnRcdValue fcn2 = toFcnRcd(b2);
         if (fcn1 == null)
         {
             throw new EvalException(EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE, new String[] { "\\sqsubseteq",
@@ -361,7 +380,7 @@ public class Bags implements ValueConstants
             throw new EvalException(EC.TLC_MODULE_ARGUMENT_ERROR_AN, new String[] { "first", "BagOfAll", "operator",
                     Values.ppr(f.toString()) });
         }
-        FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        FcnRcdValue fcn = toFcnRcd(b);
         if (fcn == null)
         {
             throw new EvalException(EC.TLC_MODULE_ARGUMENT_ERROR, new String[] { "second", "BagOfAll",
@@ -384,7 +403,7 @@ public class Bags implements ValueConstants
                 {
                     int v1 = ((IntValue) vVec.elementAt(j)).val;
                     int v2 = ((IntValue) values[i]).val;
-                    vVec.setElementAt(IntValue.gen(v1 + v2), j);
+                    vVec.setElementAt(IntValue.gen(addCounts(v1, v2)), j);
                     found = true;
                     break;
                 }
@@ -420,7 +439,7 @@ public class Bags implements ValueConstants
 
     public static Value BagToSet(Value b)
     {
-        FcnRcdValue fcn = (FcnRcdValue) b.toFcnRcd();
+        FcnRcdValue fcn = toFcnRcd(b);
         if (fcn == null)
         {
             throw new EvalException(EC.TLC_MODULE_APPLYING_TO_WRONG_VALUE, new String[] { "BagToSet",

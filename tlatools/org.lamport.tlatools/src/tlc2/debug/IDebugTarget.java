@@ -29,6 +29,7 @@ import tla2sany.semantic.OpDefNode;
 import tla2sany.semantic.SemanticNode;
 import tlc2.tool.Action;
 import tlc2.tool.INextStateFunctor;
+import tlc2.tool.IStateFunctor;
 import tlc2.tool.StatefulRuntimeException;
 import tlc2.tool.TLCState;
 import tlc2.tool.impl.Tool;
@@ -104,8 +105,6 @@ public interface IDebugTarget {
 	IDebugTarget pushFrame(Tool tool, SemanticNode expr, Context c, TLCState state);
 
 	IDebugTarget pushFrame(Tool tool, SemanticNode expr, Context c, TLCState predecessor, Action a, TLCState state);
-	
-	StepDirection pushFrame(Tool tool, OpDefNode expr, Context c, TLCState predecessor, Action a, INextStateFunctor fun);
 
 	IDebugTarget popFrame(Tool tool, SemanticNode expr, Context c, TLCState predecessor, TLCState state);
 
@@ -129,6 +128,14 @@ public interface IDebugTarget {
 	IDebugTarget popExceptionFrame(Tool tool, SemanticNode expr, Context c, TLCState predecessor, Action a, TLCState state,
 			StatefulRuntimeException e);
 
+	IDebugTarget pushNextStatesFrame(Tool tool, INextStateFunctor functor, TLCState state);
+
+	IDebugTarget popNextStatesFrame(Tool tool, INextStateFunctor functor, TLCState state);
+
+	IDebugTarget pushInitStatesFrame(Tool tool, IStateFunctor functor);
+	
+	IDebugTarget popInitStatesFrame(Tool tool, IStateFunctor functor);
+
 	IDebugTarget markInvariantViolatedFrame(Tool debugTool, SemanticNode pred, Context c, TLCState predecessor, Action a, TLCState state, StatefulRuntimeException e);
 
 	IDebugTarget markAssumptionViolatedFrame(Tool debugTool, SemanticNode pred, Context c);
@@ -143,10 +150,6 @@ public interface IDebugTarget {
 	IDebugTarget pushFrame(TLCState state);
 	
 	IDebugTarget popFrame(TLCState state);
-
-	StepDirection pushFrame(TLCState predecessor, Action a, TLCState state);
-
-	IDebugTarget popFrame(TLCState predecessor, TLCState state);
 
 	IDebugTarget setTool(Tool tool);
 }

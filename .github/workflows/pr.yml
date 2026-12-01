@@ -12,20 +12,28 @@ jobs:
       checks: write # Required by mikepenz/action-junit-report@v4
     strategy:
       matrix:
-        operating-system: [ubuntu-latest, macos-latest]
+        operating-system: [ubuntu-latest, macos-latest, windows-latest]
     steps:
+    - name: Configure LF line endings in git
+      # Git on Windows defaults to core.autocrlf=true, which checks out
+      # files with CRLF line endings.  The generate target in customBuild.xml
+      # normalizes JavaCC output to LF via fixcrlf, so checked-out files must
+      # also be LF for the grammar/code sync check (git status) to pass.
+      if: matrix.operating-system == 'windows-latest'
+      run: git config --global core.autocrlf input
     - name: Clone tlaplus/tlaplus
-      uses: actions/checkout@v4
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         # Number of commits to fetch. 0 indicates all history.
         # jgit task nested in customBuild.xml fails without history.
         fetch-depth: 0
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
       with:
         distribution: adopt
         java-version: 17
     - name: Check tla+.jj grammar/code sync
+      shell: bash
       run: |
         ant -f tlatools/org.lamport.tlatools/customBuild.xml generate
         git status
@@ -44,12 +52,14 @@ jobs:
     - name: Build tools and unit tests
       run: ant -f tlatools/org.lamport.tlatools/customBuild.xml info compile compile-test dist
     - name: Run unit tests
-      run: ant -f tlatools/org.lamport.tlatools/customBuild.xml info test -Dtest.halt=true
+      shell: bash
+      run: |
+        ant -f tlatools/org.lamport.tlatools/customBuild.xml info test -Dtest.halt=true
     - name: Generate JUnitReport
       if: always()
       run: ant -f tlatools/org.lamport.tlatools/customBuild.xml test-report
     - name: Upload raw unit test results
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       if: always()
       with:
           ## Name of the artifact to upload (discriminated by os to prevent name conflicts).
@@ -59,13 +69,22 @@ jobs:
             tlatools/org.lamport.tlatools/target/surefire-reports/TESTS-TestSuites.xml
             tlatools/org.lamport.tlatools/target/surefire-reports/junit-noframes.html
     - name: Publish unit test results
-      uses: mikepenz/action-junit-report@v4
+      uses: mikepenz/action-junit-report@db71d41eb79864e25ab0337e395c352e84523afe # v4
       if: always()
+      # Check-run creation requires checks:write, which the GITHUB_TOKEN lacks
+      # for fork PRs. The job summary is still produced before that step fails.
+      continue-on-error: true
       with:
           check_name: JUnit Test Report on ${{ matrix.operating-system }}
           report_paths: 'tlatools/org.lamport.tlatools/target/surefire-reports/TEST-*.xml'
+    - name: Upload tla2tools.jar
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      if: matrix.operating-system == 'ubuntu-latest'
+      with:
+          name: tla2tools
+          path: tlatools/org.lamport.tlatools/dist/tla2tools.jar
     - name: Clone tlaplus/CommunityModules
-      uses: actions/checkout@v4
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         repository: tlaplus/CommunityModules
         path: communitymodules/
@@ -73,6 +92,7 @@ jobs:
         # jgit task nested in customBuild.xml fails without history.
         fetch-depth: 0
     - name: Build Community Modules as Integration Test
+      shell: bash
       run: |
         mkdir -p communitymodules/tlc
         cp tlatools/org.lamport.tlatools/dist/tla2tools.jar communitymodules/tlc/
@@ -91,16 +111,21 @@ jobs:
       fail-fast: false
     steps:
     - name: Clone tlaplus/tlaplus
-      uses: actions/checkout@v4
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         # Number of commits to fetch. 0 indicates all history.
         # jgit task nested in customBuild.xml fails without history.
         fetch-depth: 0
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
       with:
         distribution: adopt
         java-version: 17
+    - name: Set up Maven 3.9.9
+      # Tycho fails with Maven 3.10.0: https://github.com/eclipse-tycho/tycho/issues/6399
+      uses: stCarolas/setup-maven@d6af6abeda15e98926a57b5aa970a96bb37f97d1 # v5
+      with:
+        maven-version: '3.9.9'
     - name: Build & Test Eclipse Toolbox with Maven
       run: |
         ${{ matrix.MVN_COMMAND }}                                                                     \
@@ -108,42 +133,9 @@ jobs:
           -Dorg.slf4j.simpleLogger.log.org.apache.maven.cli.transfer.Slf4jMavenTransferListener=warn  \
           -fae -B verify --file pom.xml
 
-      ##
-      ## Sign Toolbox macOS zip file.
-      ##
-    - name: Set up Apple Certs
-      if: matrix.operating-system == 'macos-latest'
-      run: 'echo "$APPLE_CODESIGN_CERTS" > certs.pem'
-      shell: bash
-      env:
-        APPLE_CODESIGN_CERTS: ${{ secrets.APPLE_CODESIGN_CERTS }}
-    - name: Set up Apple Key (dev)
-      if: matrix.operating-system == 'macos-latest'
-      run: 'echo "$APPLE_CODESIGN_DEVELOPER_PRIVKEY" > dev.pem'
-      shell: bash
-      env:
-        APPLE_CODESIGN_DEVELOPER_PRIVKEY: ${{ secrets.APPLE_CODESIGN_DEVELOPER_PRIVKEY }}
-    - name: Create macOS keychain, unzip, sign, and zip up TLA+ Toolbox for macOS
-      if: matrix.operating-system == 'macos-latest'
-      run: |
-           ## Convert pems stored as Github secrets to .p12 files that 'security import' accepts.
-           openssl pkcs12 -export -inkey dev.pem -in certs.pem -out dev.p12 -passin pass:${{ secrets.APPLE_CERT_PASSWORD }} -passout pass:${{ secrets.APPLE_CERT_PASSWORD }}
-           ## Create a fresh keychain "tla" and import certs and keys into it.
-           security create-keychain -p ${{ secrets.APPLE_CERT_PASSWORD }} tla
-           security import certs.pem -k tla -P ${{ secrets.APPLE_CERT_PASSWORD }} -T /usr/bin/codesign
-           security import dev.p12 -k tla -P ${{ secrets.APPLE_CERT_PASSWORD }} -T /usr/bin/codesign
-           ## Listing the keychain once is apparently required for codesign to work.
-           security list-keychains -s tla
-           ## Not sure what this is for, but hey: https://stackoverflow.com/a/40039594
-           security set-key-partition-list -S apple-tool:,apple: -s -k ${{ secrets.APPLE_CERT_PASSWORD }} tla
-           ## Unzip, sign, and zip up the TLA Toolbox.
-           unzip toolbox/org.lamport.tla.toolbox.product.product/target/products/TLAToolbox-1.8.0-macosx.cocoa.x86_64.zip
-           codesign --force --identifier org.lamport.tla.toolbox.product.product --keychain tla --deep --display --entitlements toolbox/org.lamport.tla.toolbox.product.product/entitlements.plist --options runtime --verbose=4 -h -f -s "Developer ID Application: M K (3PCM4M3RWK)" "TLA+ Toolbox.app"
-           ditto -ck --sequesterRsrc --keepParent "TLA+ Toolbox.app" TLAToolbox-1.8.0-macosx.cocoa.x86_64.zip
-           xcrun notarytool submit --wait --team-id "${{secrets.APPLE_CODESIGN_TEAM_ID}}" --apple-id "${{secrets.APPLE_CODESIGN_DEVELOPER_ID}}" --password "${{secrets.APPLE_CODESIGN_DEVELOPER_PASSWORD}}" "TLAToolbox-1.8.0-macosx.cocoa.x86_64.zip"
     - name: Upload Toolbox Artifacts (zip files)
-      uses: actions/upload-artifact@v4
-      if: matrix.operating-system == 'macos-latest' ## This avoids a name clash (TLAToolboxes) between matrix runners. The macOS runner also builds the Windows and Linux zip files. Unlike the Linux runner, it additionally codesigns the macOS zip.
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      if: matrix.operating-system == 'macos-latest' ## This avoids a name clash (TLAToolboxes) between matrix runners. The macOS runner also builds the Windows and Linux zip files.
       with:
         name: TLAToolboxes
         path: toolbox/org.lamport.tla.toolbox.product.product/target/products/*.zip
@@ -163,18 +155,18 @@ jobs:
       DIST_DIR: "tlatools/org.lamport.tlatools/dist"
     steps:
     - name: Clone tlaplus/tlaplus
-      uses: actions/checkout@v4
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         # Number of commits to fetch. 0 indicates all history.
         # jgit task nested in customBuild.xml fails without history.
         fetch-depth: 0
     - name: Clone tlaplus/examples
-      uses: actions/checkout@v4
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       with:
         repository: tlaplus/examples
         path: ${{ env.EXAMPLES_DIR }}
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4
       with:
         distribution: adopt
         java-version: 17
@@ -197,14 +189,23 @@ jobs:
           --enable_assertions
     - name: Parse tlaplus/examples modules
       run: |
-        python "$SCRIPT_DIR/parse_modules.py"                             \
-          --verbose                                                       \
-          --tools_jar_path "$DIST_DIR/tla2tools.jar"                      \
-          --apalache_path "$DEPS_DIR/apalache"                            \
-          --tlapm_lib_path "$DEPS_DIR/tlapm/library"                      \
-          --community_modules_jar_path "$DEPS_DIR/community/modules.jar"  \
-          --examples_root "$EXAMPLES_DIR"                                 \
-          --enable_assertions
+        set -o pipefail
+        # Skip Apalache-specific examples.
+        find "$EXAMPLES_DIR/specifications" \
+        -type f -iname "*.tla" -not -name "Einstein.tla" -and -not -name "IndInv_apa.tla" -and -not -name "*_TTrace_*.tla" -print0 |
+        xargs --verbose --null --no-run-if-empty --max-procs=$(nproc) --replace={TLA_FILE} sh -c \
+        'TLA_DIR=$(dirname "{TLA_FILE}") && \
+        java -ea -cp "'"$DIST_DIR/tla2tools.jar"'":$TLA_DIR:"'"$DEPS_DIR/community/modules.jar:$DEPS_DIR/tlapm/library"'" \
+        tla2sany.SANY -error-codes "{TLA_FILE}"'
+    - name: Run XMLExporter on tlaplus/examples modules
+      run: |
+        set -o pipefail
+        # Skip Apalache-specific examples.
+        find "$EXAMPLES_DIR/specifications" \
+        -type f -iname "*.tla" -not -name "Einstein.tla" -and -not -name "IndInv_apa.tla" -and -not -name "*_TTrace_*.tla" -print0 |
+        xargs --verbose --null --no-run-if-empty --max-procs=$(nproc) --replace={TLA_FILE} sh -c \
+        'java -cp "'"$DIST_DIR/tla2tools.jar:$DEPS_DIR/community/modules.jar"'" \
+        tla2sany.xml.XMLExporter -I "$(dirname "{TLA_FILE}")" -I "'"$DEPS_DIR/tlapm/library"'" "{TLA_FILE}"' > /dev/null
     - name: Model-check small tlaplus/examples models
       run: |
         SKIP=(
@@ -212,11 +213,12 @@ jobs:
           "specifications/ewd998/EWD998ChanTrace.cfg"
           # https://github.com/tlaplus/tlaplus/issues/1045
           "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg"
+          # https://github.com/tlaplus/tlaplus/issues/1353
+          "specifications/EinsteinRiddle/Einstein.cfg"
         )
-        if [ ${{ matrix.unicode }} ]; then
-          # Apalache does not yet support Unicode
-          SKIP+=("specifications/EinsteinRiddle/Einstein.cfg")
-        fi
+        # Symbolic models are checked by Apalache, whose releases target a
+        # newer Java than the one this workflow builds TLC with. Apalache is
+        # exercised against the nightly build by tlaplus/examples' own CI.
         python "$SCRIPT_DIR/check_small_models.py"                        \
           --verbose                                                       \
           --tools_jar_path "$DIST_DIR/tla2tools.jar"                      \
@@ -225,7 +227,8 @@ jobs:
           --community_modules_jar_path "$DEPS_DIR/community/modules.jar"  \
           --examples_root "$EXAMPLES_DIR"                                 \
           --enable_assertions                                             \
-          --skip "${SKIP[@]}"
+          --skip "${SKIP[@]}"                                             \
+          --skip_apalache
     - name: Smoke-test large tlaplus/examples models
       run: |
         # SimKnuthYao requires certain number of states to have been generated
@@ -239,5 +242,35 @@ jobs:
           --community_modules_jar_path "$DEPS_DIR/community/modules.jar"  \
           --examples_root "$EXAMPLES_DIR"                                 \
           --enable_assertions                                             \
-          --skip "specifications/KnuthYao/SimKnuthYao.cfg"
-
+          --skip "specifications/KnuthYao/SimKnuthYao.cfg"                \
+          --skip_apalache
+    - name: Run formatter TLAPS-dependent tests
+      if: ${{ !matrix.unicode }}
+      run: |
+        TLAPM_LIB="${{ github.workspace }}/${{ env.DEPS_DIR }}/tlapm/library"
+        CM_JAR="${{ github.workspace }}/${{ env.DEPS_DIR }}/community/modules.jar"
+        if [ -d "$TLAPM_LIB" ] && [ -f "$CM_JAR" ]; then
+          mkdir -p community-modules-tla
+          cd community-modules-tla && jar xf "$CM_JAR" && cd ..
+          ant -f tlatools/org.lamport.tlatools/customBuild.xml test-formatter-tlaps \
+            -DTLA-Library="${TLAPM_LIB}:${{ github.workspace }}/community-modules-tla"
+        else
+          echo "::notice::Skipping formatter TLAPS tests (tlapm or CommunityModules not available)"
+        fi
+    - name: Test formatter on all specs in Examples repo
+      if: ${{ !matrix.unicode }}
+      run: |
+        git clone --depth 1 https://github.com/apalache-mc/apalache.git apalache-src
+        ant -f tlatools/org.lamport.tlatools/customBuild.xml test-formatter-semantic \
+          -Dtlaplus.examples.path="${{ github.workspace }}/${{ env.EXAMPLES_DIR }}" \
+          -DTLA-Library="${{ github.workspace }}/${{ env.DEPS_DIR }}/tlapm/library:${{ github.workspace }}/community-modules-tla:${{ github.workspace }}/apalache-src/src/tla"
+    - name: Upload formatter test results
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      if: always()
+      with:
+        name: formatter-semantic-results-${{ matrix.unicode && 'unicode' || 'ascii' }}
+        path: |
+          tlatools/org.lamport.tlatools/target/surefire-reports/TEST-formatter.TlaPlusExamplesSemanticPreservationTest.xml
+          tlatools/org.lamport.tlatools/target/surefire-reports/TEST-formatter.constructs.impl.ProofConstructTest.xml
+          tlatools/org.lamport.tlatools/target/surefire-reports/TEST-formatter.constructs.impl.PickStepConstructTest.xml
+          tlatools/org.lamport.tlatools/target/surefire-reports/TEST-formatter.constructs.impl.ExtendsConstructTest.xml

@@ -31,6 +31,7 @@ import java.io.Serializable;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -40,19 +41,30 @@ import java.util.Hashtable;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import tla2sany.drivers.FrontEndException;
 import tla2sany.drivers.SANY;
+import tla2sany.drivers.SanyExitCode;
+import tla2sany.drivers.SanySettings;
+import tla2sany.drivers.SemanticException;
 import tla2sany.modanalyzer.SpecObj;
 import tla2sany.output.LogLevel;
 import tla2sany.output.SanyOutput;
+import tla2sany.output.SilentSanyOutput;
 import tla2sany.output.SimpleSanyOutput;
+import tla2sany.parser.ParseException;
+import tla2sany.parser.SyntaxTreeNode;
+import tla2sany.parser.TLAplusParser;
 import tla2sany.semantic.APSubstInNode;
+import tla2sany.semantic.AbortException;
 import tla2sany.semantic.AssumeNode;
 import tla2sany.semantic.DecimalNode;
+import tla2sany.semantic.Errors;
 import tla2sany.semantic.ExprNode;
 import tla2sany.semantic.ExprOrOpArgNode;
 import tla2sany.semantic.ExternalModuleTable;
+import tla2sany.semantic.Generator;
 import tla2sany.semantic.LabelNode;
 import tla2sany.semantic.LetInNode;
 import tla2sany.semantic.LevelConstants;
@@ -71,6 +83,7 @@ import tla2sany.semantic.SubstInNode;
 import tla2sany.semantic.SymbolNode;
 import tla2sany.semantic.TheoremNode;
 import tlc2.TLCGlobals;
+import tlc2.debug.TLCDebuggerExpression;
 import tlc2.module.BuiltInModuleHelper;
 import tlc2.module.TLCBuiltInOverrides;
 import tlc2.output.DelayedPrintStream;
@@ -84,10 +97,13 @@ import tlc2.tool.Action;
 import tlc2.tool.BuiltInOPs;
 import tlc2.tool.Defns;
 import tlc2.tool.EvalException;
+import tlc2.tool.PossibleAction;
 import tlc2.tool.Specs;
+import tlc2.tool.TLCState;
 import tlc2.tool.TLCStateMut;
 import tlc2.tool.TLCStateMutExt;
 import tlc2.tool.ToolGlobals;
+import tlc2.tool.coverage.CostModel;
 import tlc2.tool.impl.Tool.Mode;
 import tlc2.util.Context;
 import tlc2.util.List;
@@ -148,6 +164,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
     private ExprNode[] actionConstraints; // Action constraints
     private ExprNode rlReward;
     private ExprNode periodic;
+    private final java.util.List<Action> possiblePostConditions = new ArrayList<>();
     private ExprNode[] assumptions; // Assumpt	ions
     private boolean[] assumptionIsAxiom; // assumptionIsAxiom[i] is true iff assumptions[i]
                                            // is an AXIOM.  Added 26 May 2010 by LL
@@ -186,6 +203,8 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 		snapshot = defns.snapshot();
 
 		if (opDefEvaluator != null) {
+			specObj.processConstantDefns(this.defns);
+
 			// Pre-evaluate all the definitions in the spec that are constants.
 			processConstantDefns();
 		}
@@ -214,6 +233,13 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
     }
 
     private final Map<ModuleNode, Map<OpDefOrDeclNode, Object>> constantDefns = new HashMap<>();
+
+    // All workers share the value, so it has to be normalized before they read it.
+    private IValue evalConstantDefn(final ExprNode body) {
+        final IValue val = opDefEvaluator.eval(body, Context.Empty, TLCState.Empty, CostModel.DO_NOT_RECORD);
+        val.deepNormalize();
+        return val;
+    }
     
     public final Map<ModuleNode, Map<OpDefOrDeclNode, Object>> getConstantDefns() {
     	return constantDefns;
@@ -238,10 +264,6 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
       for (int i = 0; i < consts.length; i++) {
         Object val = consts[i].getToolObject(toolId);
         if (val != null && val instanceof IValue) {
-		  // We do not wrap this value in a WorkerValue, because we assume that explicit
-		  // initialization does not pose a problem here. This is based on the observation,
-          // that val is either an atom (IValue#isAtom) or a set (of sets) of atoms (primarily
-          // ModelValues).
 	      ((IValue)val).initialize();
           constantDefns.computeIfAbsent(mod, key -> new HashMap<OpDefOrDeclNode, Object>()).put(consts[i], val);
           // System.err.println(consts[i].getName() + ": " + val);
@@ -257,7 +279,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 
           if (opDef.getArity() == 0) {
             try {
-            	Object defVal = WorkerValue.demux(opDefEvaluator, opDef.getBody());
+            	Object defVal = evalConstantDefn(opDef.getBody());
             	opDef.setToolObject(toolId, defVal);
             	// https://github.com/tlaplus/tlaplus/issues/648
             	//
@@ -300,9 +322,19 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 
             	constantDefns.computeIfAbsent(mod, key -> new HashMap<OpDefOrDeclNode, Object>()).put(opDef, defVal);
             } catch (Assert.TLCRuntimeException | EvalException e) {
-              final String addendum = (e instanceof EvalException) ? "" : (" - specifically: " + e.getMessage());
-              Assert.fail(EC.TLC_CONFIG_SUBSTITUTION_NON_CONSTANT,
-                  new String[] { consts[i].getName().toString(), opDef.getName().toString(), addendum });
+              // https://github.com/tlaplus/tlaplus/issues/1109
+              // Only report a non-constant substitution error if the operator is
+              // genuinely non-constant (e.g., references a variable). If the operator
+              // IS constant-level but evaluation fails (e.g., Seq(S) cannot be
+              // enumerated), swallow the exception and let the error surface during
+              // model checking (calling getLevelBound is safe here because processSpec
+              // has already run).
+              if (symbolNodeValueLookupProvider.getLevelBound(opDef.getBody(), Context.Empty,
+                     toolId) > LevelConstants.ConstantLevel) {
+                final String addendum = (e instanceof EvalException) ? "" : (" - specifically: " + e.getMessage());
+                Assert.fail(EC.TLC_CONFIG_SUBSTITUTION_NON_CONSTANT,
+                    new String[] { consts[i].getName().toString(), opDef.getName().toString(), addendum });
+              }
             }
           }
         }
@@ -330,7 +362,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                 	continue DEFS;
                 }
                 // System.err.println(opName);
-                final Object val = WorkerValue.demux(opDefEvaluator, opDef.getBody());
+                final Object val = evalConstantDefn(opDef.getBody());
                 opDef.setToolObject(toolId, val);
                 Object def = this.defns.get(opName);
                 if (def == opDef) {
@@ -385,6 +417,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             MP.printMessage(EC.TLC_SANY_START);
         }
 		final PrintStream ps = MP.isSuppressed(EC.TLC_SANY_START) ? new DelayedPrintStream(ToolIO.out) : ToolIO.out;
+        SanyExitCode exitCode = SanyExitCode.ERROR;
         try
         {
             // SZ Feb 20, 2009:
@@ -394,7 +427,8 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             // Only if something unexpected happens the
             // exception is thrown
             SanyOutput out = new SimpleSanyOutput(ps, LogLevel.INFO);
-            SANY.frontEndMain(specObj, this.rootFile, out);
+            final SanySettings settings = SanySettings.forExternalCaller(MP.getSanySuppressedCodes(), MP.getSanyMessagesAsErrorCodes());
+            exitCode = SANY.parse(specObj, this.rootFile, out, settings);
         } catch (FrontEndException e)
         {
         	if (ps instanceof DelayedPrintStream) {
@@ -421,6 +455,10 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 		if (!specObj.semanticErrors.isSuccess()) {
 			Assert.fail(EC.TLC_PARSING_FAILED, specObj.semanticErrors.getErrors());
 		}
+        // Abort if SANY reported any elevated errors.
+        if (exitCode != SanyExitCode.OK) {
+            Assert.fail(EC.TLC_PARSING_FAILED);
+        }
 
         // Set the rootModule:
         this.moduleTbl = specObj.getExternalModuleTable();
@@ -568,218 +606,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             }
         }
 
-        // Apply module overrides:
-        for (int i = 0; i < mods.length; i++)
-        {
-        	
-        	final UniqueString modName = mods[i].getName();
-            final Class<?> userModule = this.tlaClass.loadClass(modName.toString());
-            if (userModule != null)
-            {
-            	final Map<UniqueString, Integer> opname2arity = new HashMap<>();
-            	if (!BuiltInModuleHelper.isBuiltInModule(userModule)) {
-					// Remember arity for non built-in overrides to later match with java override
-					// when loading.
-            		for (OpDefNode opDefNode : rootOpDefs) {
-            			if (opDefNode.getOriginallyDefinedInModuleNode().getName().equals(modName)) {
-            				opname2arity.put(opDefNode.getName(), opDefNode.getArity());
-            			}
-            		}
-            	}
-                // Override with a user defined Java class for the TLA+ module.
-                // Collects new definitions:
-                final Hashtable<UniqueString, IValue> javaDefs = new Hashtable<UniqueString, IValue>();
-                final Method[] mds = userModule.getDeclaredMethods();
-                for (int j = 0; j < mds.length; j++)
-                {
-                	final Method method = mds[j];
-                    int mdf = method.getModifiers();
-                    if (Modifier.isPublic(mdf) && Modifier.isStatic(mdf))
-                    {
-                        String name = TLARegistry.mapName(method.getName());
-                        UniqueString uname = UniqueString.uniqueStringOf(name);
-						if (method.getAnnotation(TLAPlusOperator.class) != null
-								|| method.getAnnotation(Evaluation.class) != null) {
-							// Skip, handled below with annotation based mechanism.
-							continue;
-						}
-                    	final int acnt = method.getParameterCount();
-                    	final Value val = MethodValue.get(method);
-                        
-                        if (!BuiltInModuleHelper.isBuiltInModule(userModule)) {
-                    		final URL resource = userModule.getResource(userModule.getSimpleName() + ".class");
-                    		// Print success or failure of loading the module override (arity mismatch).
-							final Integer arity = opname2arity.get(uname);
-							if (arity == null || arity != acnt) {
-								MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MISMATCH, uname.toString(),
-										resource.toExternalForm(), val.toString());
-							} else {
-		                        javaDefs.put(uname, val);
-								MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED, uname.toString(),
-										resource.toExternalForm(), val.toString());
-							}
-                        } else {
-                            javaDefs.put(uname, val);
-                        }
-                    }
-                }
-                // Adds/overrides new definitions:
-                //TODO This loop could be merged with the previous loop
-                // by using mods[i].getOpDef(UniqueString) right away
-                // without javaDefns.
-                OpDefNode[] opDefs = mods[i].getOpDefs();
-                for (int j = 0; j < opDefs.length; j++)
-                {
-                    UniqueString uname = opDefs[j].getName();
-                    Object val = javaDefs.get(uname);
-                    if (val != null)
-                    {
-                        opDefs[j].getBody().setToolObject(toolId, val);
-                        this.defns.put(uname, val);
-                    }
-                }
-            }
-        }
-		// Load override definitions through user-provided index class. In other words,
-		// a user creates a class that implements the interface ITLCOverrides.
-		// ITLCOverride defines a single method that returns an array of classes which
-		// define Java overrides (this approach is simpler and faster than scanning
-		// the complete classpath). To load user-provided index classes, pass the
-        // -Dtlc2.overrides.TLCOverrides property with a list of index classes
-        // separated by the system's path separator (":", ";").  If no property is given,
-        // the default is to load the first class on the classpath with name tlc2.overrides.TLCOverrides
-        // that implements tlc2.overrides.ITLCOverrides.  This is usually the tlc2.overrides.TLCOverrides
-        // provided by the CommunityModules.
-        boolean hasCallableValue = false;
-		final String tlcOverrides = TLCBuiltInOverrides.class.getName() + File.pathSeparator
-				+ System.getProperty("tlc2.overrides.TLCOverrides", "tlc2.overrides.TLCOverrides");
-		for (String ovrde : tlcOverrides.split(File.pathSeparator)) {
-			final Class<?> idx = this.tlaClass.loadClass(ovrde);
-			if (idx != null && ITLCOverrides.class.isAssignableFrom(idx)) {
-				try {
-					final ITLCOverrides index = (ITLCOverrides) idx.newInstance();
-					final Class<?>[] candidateClasses = index.get();
-					for (Class<?> c : candidateClasses) {
-						final Method[] candidateMethods = c.getDeclaredMethods();
-						LOOP: for (Method m : candidateMethods) {
-							
-							
-							final Evaluation evaluation = m.getAnnotation(Evaluation.class);
-							if (evaluation != null) {
-								final ModuleNode moduleNode = modSet.get(evaluation.module());
-								if (moduleNode == null) {
-									if (evaluation.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
-											evaluation.module() + "!" + evaluation.definition(),
-											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
-									continue LOOP;
-								}
-								final OpDefNode opDef = moduleNode.getOpDef(evaluation.definition());
-								if (opDef == null) {
-									if (evaluation.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
-											evaluation.module() + "!" + evaluation.definition(),
-											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
-									continue LOOP;
-								}
-								
-								// Either load the first EvaluatingValue or combine multiple EvaluatingValues for this operator into
-								// a PriorityEvaluatingValue that -given by the EVs priority- keeps evaluating every EV until one returns
-								// a Value.
-								final Object toolObject = opDef.getBody().getToolObject(toolId);
-								if (toolObject instanceof EvaluatingValue) {
-									final Value val = new PriorityEvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef, (EvaluatingValue) toolObject);
-									opDef.getBody().setToolObject(toolId, val);
-				                    this.defns.put(evaluation.definition(), val);
-								} else if (toolObject instanceof PriorityEvaluatingValue) {
-									final PriorityEvaluatingValue mev = (PriorityEvaluatingValue) toolObject;
-									mev.add(new EvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef));
-								} else {
-									final Value val = new EvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef);
-									opDef.getBody().setToolObject(toolId, val);
-				                    this.defns.put(evaluation.definition(), val);
-								}
-			                    
-								// Print success of loading the module override.
-			                    if (!evaluation.silent()) {
-			                    	MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
-			                    			evaluation.module() + "!" + evaluation.definition(),
-			                    			c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
-			                    }
-			                    
-			                    // continue with next method (don't try to also load Execution annotation below).
-			                    continue LOOP;
-							}
-							
-							final TLAPlusCallable jev = m.getAnnotation(TLAPlusCallable.class);
-							if (jev != null) {
-								
-								final ModuleNode moduleNode = modSet.get(jev.module());
-								if (moduleNode == null) {
-									if (jev.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
-											jev.module() + "!" + jev.definition(),
-											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
-									continue LOOP;
-								}
-								final OpDefNode opDef = moduleNode.getOpDef(jev.definition());
-								if (opDef == null) {
-									if (jev.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
-											jev.module() + "!" + jev.definition(),
-											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
-									continue LOOP;
-								}
-								
-								final Value val = new CallableValue(m, jev.minLevel(), opDef);
-								opDef.getBody().setToolObject(toolId, val);
-			                    this.defns.put(jev.definition(), val);
-			                    hasCallableValue = true;
-			                    
-								// Print success of loading the module override.
-								MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
-										jev.module() + "!" + jev.definition(),
-										c.getResource(c.getSimpleName() + ".class").toExternalForm(), val.toString());
-			                    
-			                    // continue with next method (don't try to also load Execution annotation below).
-			                    continue LOOP;
-							}
-							
-							final TLAPlusOperator opOverrideCandidate = m.getAnnotation(TLAPlusOperator.class);
-							if (opOverrideCandidate != null) {
-								final ModuleNode moduleNode = modSet.get(opOverrideCandidate.module());
-								if (moduleNode == null) {
-									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
-											opOverrideCandidate.identifier(), opOverrideCandidate.module(), m.toString());
-									continue LOOP;
-								}
-								final OpDefNode opDef = moduleNode.getOpDef(opOverrideCandidate.identifier());
-								if (opDef == null) {
-									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
-											opOverrideCandidate.identifier(), opOverrideCandidate.module(), m.toString());
-									continue LOOP;
-								}
-
-								final Value val = MethodValue.get(m, opOverrideCandidate.minLevel());
-								if (opDef.getArity() != m.getParameterCount()) {
-									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MISMATCH,
-											opDef.getName().toString(), c.getName(), val.toString());
-									continue LOOP;
-								} else {
-									if (opOverrideCandidate.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
-											opDef.getName().toString(), c.getName(),
-											val instanceof MethodValue ? val.toString() : val.getClass().getName()); // toString of non-MethodValue instances can be expensive.
-								}
-
-								opDef.getBody().setToolObject(toolId, val);
-								this.defns.put(opOverrideCandidate.identifier(), val);
-							}
-						}
-					}
-				} catch (InstantiationException | IllegalAccessException e) {
-					// TODO Specific error code.
-					Assert.fail(EC.GENERAL);
-					return;
-				}
-	        }
-		}
-        
+        boolean hasCallableValue = processModuleOverrides(mods, rootOpDefs, modSet, overrides);
 
         Set<String> overriden = new HashSet<String>();
         // Apply config file overrides to constants:
@@ -1002,7 +829,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 				if (opDef.getLevel() == LevelNode.VariableLevel) {
 					MP.printWarning(EC.TLC_LIVE_FORMULA_STATE_LEVEL, new String[] { propName });
 				}
-                this.processConfigProps(propName, opDef.getBody(), Context.Empty, List.Empty);
+                this.processConfigProps(propName, propName, opDef.getBody(), Context.Empty, List.Empty);
             } else if (prop == null)
             {
                 Assert.fail(EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED, new String[] { "property", propName });
@@ -1073,23 +900,6 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             Assert.fail(EC.TLC_CONFIG_MISSING_NEXT);
         }
         
-		if (this.config.getSpec().length() == 0 && !this.config.getProperties().isEmpty()
-				&& this.impliedTemporals.length > 0) {
-			// Raise a warning if the specification verifies one or more PROPERTIES but
-			// lacks a behavior spec (SPECIFICATION), having only INIT and NEXT. However, if
-			// the verified PROPERTY is a refinement check against another spec that doesn't
-			// assert fairness (i.e., this.impliedTemporals is empty), then it's acceptable
-			// to have PROPERTY without a corresponding SPECIFICATION.
-			MP.printWarning(EC.TLC_CONFIG_NO_SPEC_BUT_PROPERTY, new String[] { "" });
-		}
-
-		if (this.config.getSpec().length() > 0 && !this.config.getProperties().isEmpty()
-				&& this.impliedTemporals.length > 0 && this.temporals.length == 0) {
-			// Raise a warning if the specification verifies one or more PROPERTIES but
-			// the behavior spec (SPECIFICATION) lacks a fairness constraint.
-			MP.printWarning(EC.TLC_CONFIG_NO_FAIRNESS_BUT_LIVE_PROPERTY,
-					new String[] { specName, ((OpDefNode) this.defns.get(specName)).getLocation().toString() });
-		}
 
 		if (this.config.getSpec().length() > 0 && this.config.getProperties().size() == 1
 				&& this.temporals.length > 0
@@ -1113,15 +923,19 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 		// class of Tool) is still null at this point; the implementation of
 		// getInvariants requires access to SpecProcessor in order to process
 		// RuntimeInvariantTemplates.
-        final java.util.List<Action> overrides = specObj.getInvariants(this);
+		try {
+			java.util.List<Action> overrides = specObj.getInvariants(this);
 
-        final ArrayList<Action> a = new ArrayList<>(Arrays.asList(this.invariants));
-		a.addAll(overrides);
-        this.invariants = a.toArray(Action[]::new);
+			final ArrayList<Action> a = new ArrayList<>(Arrays.asList(this.invariants));
+			a.addAll(overrides);
+			this.invariants = a.toArray(Action[]::new);
 
-        final ArrayList<String> b = new ArrayList<>(Arrays.asList(this.invNames));
-        b.addAll(overrides.stream().map(act -> act.getNameOfDefault()).collect(Collectors.toList()));
-        this.invNames = b.toArray(String[]::new);
+			final ArrayList<String> b = new ArrayList<>(Arrays.asList(this.invNames));
+			b.addAll(overrides.stream().map(act -> act.getNameOfDefault()).collect(Collectors.toList()));
+			this.invNames = b.toArray(String[]::new);
+		} catch (ParseException | SemanticException | AbortException e) {
+			Assert.fail(EC.TLC_PARSING_FAILED2, e);
+		}
         
 		// Process the model constraints in the config. It's done after all
 		// other config processing because it used to be processed lazy upon the
@@ -1135,6 +949,8 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
         processRLReward();
         
         processPeriodic();
+
+        processConfigPossible();
     }
 
     /** 
@@ -1238,6 +1054,29 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             this.processConfigSpec(pred1.getBody(), c, subs.cons(pred1), stack);
             return;
         }
+        if (pred instanceof LetInNode)
+        {
+            // A LetInNode appears when the SPECIFICATION formula (or a
+            // sub-formula reached during structural decomposition) is a
+            // LET/IN expression.  For example:
+            //
+            //   Spec == LET id(a) == a IN id(Init /\ [][Next]_vars)
+            //
+            // Peel off the LET wrapper and continue decomposition on the
+            // body (the IN part).  The LET-defined operators need no
+            // explicit registration: SANY's AST links every operator
+            // reference in the body directly to its OpDefNode, so the
+            // existing OpApplNode handler (and getOpContext inlining)
+            // will resolve them.  This is the same pattern used for
+            // LetInKind throughout the codebase:
+            //   - Tool#getActions, getInitStates, getNextStates
+            //   - Liveness#astToLive
+            //   - Spec#collectPrimedLocs
+            //   - SpecProcessor.SubscriptCollector#enter
+            LetInNode pred1 = (LetInNode) pred;
+            this.processConfigSpec(pred1.getBody(), c, subs, stack);
+            return;
+        }
         
         if (pred instanceof OpApplNode)
         {
@@ -1272,6 +1111,31 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                     {
                         Assert.fail(EC.TLC_CONFIG_SPEC_IS_TRIVIAL, opNode.getName().toString());
                     }
+                } else if (val instanceof LazyValue)
+                {
+                    // A LazyValue appears when the parameterized-instantiation inlining
+                    // below recurses into an operator body whose formal parameter is
+                    // reached — either because the body IS the parameter (identity
+                    // operator) or because structural decomposition (e.g., splitting
+                    // conjunctions) exposes one. For example (see Github1244Test):
+                    //
+                    //   MyInit(myInit) == myInit
+                    //   Spec == MyInit(Init) /\ [][Next]_vars
+                    //
+                    // The conjunction handler splits Spec, then inlining recurses into
+                    // MyInit's body "myInit", which is looked up in the context.
+                    // getOpContext wraps each argument in a LazyValue — a closure pairing
+                    // the argument expression with its call-site context. Unwrap and
+                    // continue structural decomposition on the original argument
+                    // expression in its correct scope. See also Github817cTest and
+                    // Github817dTest for the analogous processConfigProps cases.
+                    final LazyValue lv = (LazyValue) val;
+                    // pred1 is a formal-parameter reference (an internal artifact of inlining);
+                    // remove it so the stack only contains semantically meaningful nodes for
+                    // property tagging at the level-3 handler below.
+                    final SemanticNode removed = stack.remove(stack.size() - 1);
+                    assert removed == pred1;
+                    this.processConfigSpec((ExprNode) lv.expr, lv.con, subs, stack);
                 } else
                 {
                     Assert
@@ -1531,12 +1395,19 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
     }
 
     /* Process the PROPERTIES field of the config file. */
-    private final void processConfigProps(String name, ExprNode pred, Context c, List subs)
+    private final void processConfigProps(String name, final String configName, ExprNode pred, Context c, List subs)
     {
         if (pred instanceof SubstInNode)
         {
             SubstInNode pred1 = (SubstInNode) pred;
-            this.processConfigProps(name, pred1.getBody(), c, subs.cons(pred1));
+            this.processConfigProps(name, configName, pred1.getBody(), c, subs.cons(pred1));
+            return;
+        }
+        if (pred instanceof LetInNode)
+        {
+            // See the analogous LetInNode handling in processConfigSpec.
+            LetInNode pred1 = (LetInNode) pred;
+            this.processConfigProps(name, configName, pred1.getBody(), c, subs);
             return;
         }
         if (pred instanceof OpApplNode)
@@ -1546,7 +1417,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
             final SymbolNode opNode = pred1.getOperator();
             final Object val = symbolNodeValueLookupProvider.lookup(opNode, c, false, toolId);
 
-            if (args.length == 0)
+            if (args.length == 0 && opNode.getKind() != VariableDeclKind)
             {
                 if (val instanceof OpDefNode)
                 {
@@ -1554,7 +1425,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                     {
                         Assert.fail(EC.TLC_CONFIG_OP_NO_ARGS, opNode.getName().toString());
                     }
-                    this.processConfigProps(opNode.getName().toString(), ((OpDefNode) val).getBody(), c, subs);
+                    this.processConfigProps(opNode.getName().toString(), configName, ((OpDefNode) val).getBody(), c, subs);
                 } else if (val == null)
                 {
                     Assert.fail(EC.TLC_CONFIG_OP_NOT_IN_SPEC, opNode.getName().toString());
@@ -1564,6 +1435,27 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                     {
                         Assert.fail(EC.TLC_CONFIG_SPEC_IS_TRIVIAL, opNode.getName().toString());
                     }
+                } else if (val instanceof LazyValue)
+                {
+                    // A LazyValue appears when the parameterized-instantiation inlining
+                    // below recurses into an operator body whose formal parameter is
+                    // reached — either because the body IS the parameter (identity
+                    // operator) or because structural decomposition (e.g., splitting
+                    // conjunctions) exposes one. Examples:
+                    //
+                    //   id(a) == a                                        (Github817cTest)
+                    //   PROPERTY id(Refinement)
+                    //
+                    //   CheckBoth(s, l) == s /\ l                        (Github817dTest)
+                    //   PROPERTY CheckBoth(Refinement, op(TRUE))
+                    //
+                    // getOpContext wraps each argument in a LazyValue — a closure pairing
+                    // the argument expression with its call-site context. Unwrap and
+                    // continue structural decomposition on the original argument
+                    // expression in its correct scope. See also Github1244Test for the
+                    // analogous processConfigSpec case.
+                    final LazyValue lv = (LazyValue) val;
+                    this.processConfigProps(name, configName, (ExprNode) lv.expr, lv.con, subs);
                 } else
                 {
                     Assert
@@ -1602,7 +1494,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 					// Link the operator's (formal) parameters to the given args.
 					c = symbolNodeValueLookupProvider.getOpContext(odn, args, c, false, toolId);
 					// Recurse.
-					this.processConfigProps(opNode.getName().toString(), odn.getBody(), c, subs);
+					this.processConfigProps(opNode.getName().toString(), configName, odn.getBody(), c, subs);
 					return;
 				}
 			}
@@ -1633,7 +1525,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 					Context c1;
 					while ((c1 = ctxts.nextElement()) != null) {
 						final ExprNode expr = (ExprNode) args[0];
-						this.processConfigProps(expr.toString(), expr, c1, subs);
+						this.processConfigProps(expr.toString(), configName, expr, c1, subs);
 					}
 					return;
 				}
@@ -1643,7 +1535,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                 for (int i = 0; i < args.length; i++)
                 {
                     ExprNode conj = (ExprNode) args[i];
-                    this.processConfigProps(conj.toString(), conj, c, subs);
+                    this.processConfigProps(conj.toString(), configName, conj, c, subs);
                 }
                 return;
             }
@@ -1659,10 +1551,10 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                         name = boxArg1.getOperator().getName().toString();
                     }
                     this.impliedActNameVec.addElement(name);
-                    this.impliedActionVec.addElement(new Action(Specs.addSubsts(boxArg, subs), c));
+                    this.impliedActionVec.addElement(new Action(Specs.addSubsts(boxArg, subs), c, configName));
                 } else if (symbolNodeValueLookupProvider.getLevelBound(boxArg, c, toolId) < 2)
                 {
-                    this.invVec.addElement(new Action(Specs.addSubsts(boxArg, subs), c));
+                    this.invVec.addElement(new Action(Specs.addSubsts(boxArg, subs), c, configName));
                     if ((boxArg instanceof OpApplNode) && (((OpApplNode) boxArg).getArgs().length == 0))
                     {
                         name = ((OpApplNode) boxArg).getOperator().getName().toString();
@@ -1670,7 +1562,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
                     this.invNameVec.addElement(name);
                 } else
                 {
-                    this.impliedTemporalVec.addElement(new Action(Specs.addSubsts(pred, subs), c));
+                    this.impliedTemporalVec.addElement(new Action(Specs.addSubsts(pred, subs), c, configName));
                     this.impliedTemporalNameVec.addElement(name);
                 }
                 return;
@@ -1678,21 +1570,39 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
           // The following case added by LL on 13 Nov 2009 to handle subexpression names.
           if (opcode ==  OPCODE_nop)
            {
-               this.processConfigProps(name, (ExprNode) args[0], c, subs);
+               this.processConfigProps(name, configName, (ExprNode) args[0], c, subs);
                return;
            }
         }
         int level = symbolNodeValueLookupProvider.getLevelBound(pred, c, toolId);
         if (level <= 1)
         {
-            this.impliedInitVec.addElement(new Action(Specs.addSubsts(pred, subs), c));
+            this.impliedInitVec.addElement(new Action(Specs.addSubsts(pred, subs), c, configName));
             this.impliedInitNameVec.addElement(name);
         } else if (level == 3)
         {
-            this.impliedTemporalVec.addElement(new Action(Specs.addSubsts(pred, subs), c));
+			this.impliedTemporalVec
+					.addElement(new Action(Specs.addSubsts(pred, subs), c, configName));
             this.impliedTemporalNameVec.addElement(name);
+        } else if (level == 2)
+        {
+			if (pred instanceof OpApplNode
+					&& BuiltInOPs.getOpCode(((OpApplNode) pred).getOperator().getName()) == OPCODE_sa) {
+				// PROPERTY A where formula A == [ ... ]_v 
+				Assert.fail(EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL_SQUARE_A_SUB_V,
+						new String[] { name, pred.getLocation().toString() });
+			} else if (pred instanceof OpApplNode
+					&& BuiltInOPs.getOpCode(((OpApplNode) pred).getOperator().getName()) == OPCODE_aa) {
+				// PROPERTY A where formula A == << ... >>_v 
+				Assert.fail(EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL_ANGLE_A_SUB_V,
+						new String[] { name, pred.getLocation().toString() });				
+			} else {
+				Assert.fail(EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL,
+						new String[] { name, pred.getLocation().toString() });
+        	}
         } else
         {
+        	// There is no other level beyond 0..3, but let's keep this branch to be on the safe side.
             Assert.fail(EC.TLC_CONFIG_PROPERTY_NOT_CORRECTLY_DEFINED, name);
         }
     }
@@ -1746,9 +1656,15 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 	}
   
 	private void processActionConstraints() {
-	    Vect names = this.config.getActionConstraints();
-	    this.actionConstraints = new ExprNode[names.size()];
-	    int idx = 0;
+	    final java.util.List<ExprNode> constrList = new ArrayList<>();
+
+	    final Vect<String> names = this.config.getActionConstraints();
+
+	    // Add all constraints defined on the command-line.
+	    final java.util.List<OpDefNode> constraints = specObj.getActionConstraints();
+	    constraints.forEach(def -> this.defns.put(def.getName().toString(), def));
+	    constraints.forEach(def -> names.addElement(def.getName().toString()));
+
 	    for (int i = 0; i < names.size(); i++)
 	    {
 	        String name = (String) names.elementAt(i);
@@ -1766,7 +1682,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 	            // with an Action instance).
 	            assert body.getToolObject(toolId) == null;
 	            body.setToolObject(toolId, def);
-	            this.actionConstraints[idx++] = body;
+	            constrList.add(body);
 	        } else if (constr != null)
 	        {
 	            if (!(constr instanceof IBoolValue) || !((BoolValue) constr).val)
@@ -1779,22 +1695,213 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 	            Assert.fail(EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED, new String[] { "action constraint", name });
 	        }
 	    }
-	    // Shrink in case array has been overallocated
-	    if (idx < this.actionConstraints.length)
-	    {
-	        ExprNode[] constrs = new ExprNode[idx];
-	        for (int i = 0; i < idx; i++)
-	        {
-	            constrs[i] = this.actionConstraints[i];
+	    
+	    this.actionConstraints = constrList.toArray(new ExprNode[0]);
+	}
+
+	/**
+	 * Processes the _POSSIBLE config keyword by dynamically generating a TLA+ module
+	 * at runtime, parsing and semantically analyzing it via SANY, then wiring the
+	 * resulting operators into TLC's action constraints and postconditions.
+	 *
+	 * <p>The {@code _POSSIBLE} keyword (as written in the .cfg file) names zero-arity
+	 * predicates from the user's spec that should be witnessed (evaluated to TRUE) in
+	 * at least one reachable state.  Each predicate must be wrapped in a
+	 * {@code _Possible!_Track(pred, "pred")} call so that per-worker counters are
+	 * maintained via named registers.  Because the predicate names come from the
+	 * config file, this wrapping cannot be expressed statically — a synthetic module
+	 * is generated instead.</p>
+	 *
+	 * <p>For a spec {@code MySpec} with {@code _POSSIBLE P1, P2}, the generated module
+	 * looks like:</p>
+	 * <pre>
+	 *   ---- MODULE _PossibleModule_nnn ----
+	 *   EXTENDS MySpec, _Possible
+	 *
+	 *   _PossibleAC_P1_nnn  == _Track(P1, "P1")
+	 *   _PossibleAC_P2_nnn  == _Track(P2, "P2")
+	 *   _PossiblePC_P1_nnn  == _CheckName("P1")
+	 *   _PossiblePC_P2_nnn  == _CheckName("P2")
+	 *   ====
+	 * </pre>
+	 *
+	 * <p>The module extends the user's root module (to bring predicates into scope)
+	 * and {@code _Possible} (to access the tracking operators).  The generated source
+	 * is parsed and analyzed through the same SANY pipeline used by
+	 * {@link tlc2.debug.TLCDebuggerExpression#process}, with unresolved dependencies
+	 * loaded via {@link tlc2.debug.TLCDebuggerExpression#resolveDependencies}.  After
+	 * semantic analysis, {@code processConstantsDynamicExtendee} and
+	 * {@code processModuleOverrides} hook up Java overrides — notably
+	 * {@link tlc2.module._Possible#counts _Possible._Counts}.</p>
+	 *
+	 * <p>The generated operators are then wired into the model checker.  Each
+	 * {@code _PossibleAC_<name>_nnn} is routed to either model constraints or
+	 * action constraints based on the user predicate's SANY level:</p>
+	 * <ul>
+	 *   <li>State-level predicates ({@code level <= VariableLevel}) are appended
+	 *       to {@code this.modelConstraints}, so _Track is evaluated via
+	 *       {@code isInModel(state)} for every discovered state — including
+	 *       terminal/deadlock states that have no outgoing transitions.  This
+	 *       avoids false failures where a predicate is true only in such states
+	 *       but would never be tracked if wired through action constraints.</li>
+	 *   <li>Action-level predicates ({@code level >= ActionLevel}) are appended
+	 *       to {@code this.actionConstraints}, so _Track is evaluated on every
+	 *       transition via {@code isInActions(s1, s2)}.</li>
+	 *   <li>One operator per predicate avoids a CostModelCreator
+	 *       assertion failure when the coverage system walks a combined /\
+	 *       expression that shares the _Track LAMBDA body.</li>
+	 *   <li>One {@link PossibleAction} per predicate is added to
+	 *       {@code this.possiblePostConditions}.  Each wraps its generated check
+	 *       expression but reports the user's original predicate name and location
+	 *       in error messages.</li>
+	 * </ul>
+	 *
+	 * @see tlc2.debug.TLCDebuggerExpression#process
+	 * @see tlc2.module._Possible
+	 * @see tla2sany.StandardModules._Possible
+	 */
+	private void processConfigPossible() {
+	    final Vect possibleNames = this.config.getPossible();
+	    if (possibleNames.size() == 0) {
+	        return;
+	    }
+
+	    final OpDefNode[] userPredicates = new OpDefNode[possibleNames.size()];
+	    for (int i = 0; i < possibleNames.size(); i++) {
+	        final String name = (String) possibleNames.elementAt(i);
+	        final Object pred = this.defns.get(name);
+	        if (pred == null) {
+	            Assert.fail(EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED, new String[] { "possible", name });
 	        }
-	        this.actionConstraints = constrs;
+	        if (!(pred instanceof OpDefNode)) {
+	            Assert.fail(EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT, new String[] { "possible", name });
+	        }
+	        final OpDefNode def = (OpDefNode) pred;
+	        if (def.getArity() != 0) {
+	            Assert.fail(EC.TLC_CONFIG_ID_REQUIRES_NO_ARG, new String[] { "possible", name });
+	        }
+	        // https://github.com/tlaplus/tlaplus/issues/827
+	        if (def.getLevel() >= LevelConstants.TemporalLevel) {
+	            Assert.fail(EC.TLC_CONFIG_ID_HAS_VALUE,
+	                new String[] { "possible", name, "a temporal formula; only state- and action-level predicates are supported" });
+	        }
+	        userPredicates[i] = def;
+	    }
+
+	    final String rootModName = this.rootModule.getName().toString();
+	    final String modName = this.rootModule.generateUnusedName("_PossibleModule_%s");
+
+	    // Generate one action constraint operator per predicate to avoid a
+	    // CostModelCreator assertion failure when the coverage system walks a
+	    // combined /\ expression that references the shared _Track LAMBDA
+	    // body multiple times under the same parent node.
+	    final String[] acOpNames = new String[possibleNames.size()];
+	    final StringBuilder acDefs = new StringBuilder();
+	    for (int i = 0; i < possibleNames.size(); i++) {
+	        final String name = (String) possibleNames.elementAt(i);
+	        acOpNames[i] = this.rootModule.generateUnusedName("_PossibleAC_" + name + "_%s");
+	        acDefs.append(acOpNames[i]).append(" == _Track(").append(name).append(", \"").append(name).append("\")\n\n");
+	    }
+
+	    final String[] pcOpNames = new String[possibleNames.size()];
+	    final StringBuilder pcDefs = new StringBuilder();
+	    for (int i = 0; i < possibleNames.size(); i++) {
+	        final String name = (String) possibleNames.elementAt(i);
+	        pcOpNames[i] = this.rootModule.generateUnusedName("_PossiblePC_" + name + "_%s");
+	        pcDefs.append(pcOpNames[i]).append(" == _CheckName(\"").append(name).append("\")\n\n");
+	    }
+
+	    final String moduleStr = String.format(
+	        "---- MODULE %s ----\nEXTENDS %s, _Possible\n\n%s%s\n\n====",
+	        modName, rootModName, acDefs, pcDefs);
+
+	    try {
+	        final byte[] moduleBytes = moduleStr.getBytes(StandardCharsets.UTF_8);
+	        final TLAplusParser parser = new TLAplusParser(new SilentSanyOutput(), moduleBytes);
+	        final boolean syntaxOk = parser.parse();
+	        final SyntaxTreeNode syntaxRoot = parser.ParseTree;
+	        if (!syntaxOk || syntaxRoot == null) {
+	            Assert.fail(EC.TLC_PARSING_FAILED2, "_POSSIBLE: syntax error in generated module");
+	            return;
+	        }
+
+	        final ExternalModuleTable emt = this.getModuleTbl();
+	        final Errors semanticLog = new Errors();
+
+	        TLCDebuggerExpression.resolveDependencies(this, emt,
+	            Stream.of(parser.dependencies())
+	                .filter(dep -> emt.getModuleNode(dep) == null)
+	                .collect(Collectors.toList()),
+	            semanticLog);
+
+	        final Generator gen = new Generator(emt, semanticLog);
+	        final ModuleNode module = gen.generate(syntaxRoot);
+	        if (module == null || semanticLog.isFailure()) {
+	            Assert.fail(EC.TLC_PARSING_FAILED2,
+	                "_POSSIBLE: semantic analysis of generated module failed");
+	            return;
+	        }
+
+	        final Errors levelErrors = new Errors();
+	        module.levelCheck(levelErrors);
+	        if (levelErrors.isFailure()) {
+	            Assert.fail(EC.TLC_PARSING_FAILED2,
+	                "_POSSIBLE: level checking of generated module failed\n" + levelErrors.toString());
+	            return;
+	        }
+
+	        processConstantsDynamicExtendee(module);
+	        processModuleOverrides(module, emt);
+
+	        // Partition _Track wrappers by the user predicate's level: state-level
+	        // predicates go into model constraints (evaluated per state via isInModel),
+	        // action-level predicates into action constraints (evaluated per transition
+	        // via isInActions).  This matters for terminal/deadlock states that have no
+	        // outgoing transitions: action constraints are never evaluated for them, so
+	        // a state-level predicate would never be tracked.
+	        final java.util.List<ExprNode> stateConstrs = new ArrayList<>();
+	        final java.util.List<ExprNode> actionConstrs = new ArrayList<>();
+	        for (int i = 0; i < possibleNames.size(); i++) {
+	            final OpDefNode acOp = module.getOpDef(acOpNames[i]);
+	            final ExprNode body = acOp.getBody();
+	            body.setToolObject(toolId, acOp);
+	            if (userPredicates[i].getLevel() <= LevelConstants.VariableLevel) {
+	                stateConstrs.add(body);
+	            } else {
+	                actionConstrs.add(body);
+	            }
+	        }
+	        if (!actionConstrs.isEmpty()) {
+	            final java.util.List<ExprNode> merged = new ArrayList<>(Arrays.asList(this.actionConstraints));
+	            merged.addAll(actionConstrs);
+	            this.actionConstraints = merged.toArray(ExprNode[]::new);
+	        }
+	        if (!stateConstrs.isEmpty()) {
+	            final java.util.List<ExprNode> merged = new ArrayList<>(Arrays.asList(this.modelConstraints));
+	            merged.addAll(stateConstrs);
+	            this.modelConstraints = merged.toArray(ExprNode[]::new);
+	        }
+
+	        for (int i = 0; i < possibleNames.size(); i++) {
+	            final OpDefNode pcOp = module.getOpDef(pcOpNames[i]);
+	            this.possiblePostConditions.add(
+	                new PossibleAction(pcOp.getBody(), Context.Empty, userPredicates[i]));
+	        }
+	    } catch (ParseException | SemanticException | AbortException e) {
+	        Assert.fail(EC.TLC_PARSING_FAILED2, e);
 	    }
 	}
-    
+
 	private final void processModelConstraints() {
-	    Vect names = this.config.getConstraints();
-	    this.modelConstraints = new ExprNode[names.size()];
-	    int idx = 0;
+	    final java.util.List<ExprNode> constrList = new ArrayList<>();
+
+	    final Vect<String> names = this.config.getConstraints();
+
+	    // Add all constraints defined on the command-line.
+	    final java.util.List<OpDefNode> constraints = specObj.getConstraints();
+	    constraints.forEach(def -> this.defns.put(def.getName().toString(), def));
+	    constraints.forEach(def -> names.addElement(def.getName().toString()));
+
 	    for (int i = 0; i < names.size(); i++)
 	    {
 	        String name = (String) names.elementAt(i);
@@ -1812,7 +1919,7 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 	            // with an Action instance).
 	            assert body.getToolObject(toolId) == null;
 	            body.setToolObject(toolId, def);
-				this.modelConstraints[idx++] = body;
+	            constrList.add(body);
 	        } else if (constr != null)
 	        {
 	            if (!(constr instanceof IBoolValue) || !((BoolValue) constr).val)
@@ -1824,17 +1931,8 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 	            Assert.fail(EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED, new String[] { "constraint", name });
 	        }
 	    }
-		// Shrink modelContraints in case we allocated a too large array. See
-		// nested if block above for why some constraints don't get instantiated.
-	    if (idx < this.modelConstraints.length)
-	    {
-	        ExprNode[] constrs = new ExprNode[idx];
-	        for (int i = 0; i < idx; i++)
-	        {
-	            constrs[i] = this.modelConstraints[i];
-	        }
-	        this.modelConstraints = constrs;
-	    }
+	    
+	    this.modelConstraints = constrList.toArray(new ExprNode[0]);
 	}
 	 
     /*************************************************************************
@@ -2009,6 +2107,230 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
         }
     }
 
+    public boolean processModuleOverrides(ModuleNode module, final ExternalModuleTable moduleTbl) {
+		final ModuleNode[] mods = moduleTbl.getModuleNodes();
+		final Map<String, ModuleNode> modSet = new HashMap<String, ModuleNode>();
+		for (int i = 0; i < mods.length; i++) {
+			modSet.put(mods[i].getName().toString(), mods[i]);
+		}
+		return processModuleOverrides(mods, module.getOpDefs(), modSet, new Hashtable());
+    }
+
+    public boolean processModuleOverrides(final ModuleNode[] mods, final OpDefNode[] rootOpDefs, Map<String, ModuleNode> modSet, Hashtable overrides) {
+        // Apply module overrides:
+        for (int i = 0; i < mods.length; i++)
+        {
+        	
+        	final UniqueString modName = mods[i].getName();
+            final Class<?> userModule = this.tlaClass.loadClass(modName.toString());
+            if (userModule != null)
+            {
+            	final Map<UniqueString, Integer> opname2arity = new HashMap<>();
+            	if (!BuiltInModuleHelper.isBuiltInModule(userModule)) {
+					// Remember arity for non built-in overrides to later match with java override
+					// when loading.
+            		for (OpDefNode opDefNode : rootOpDefs) {
+            			if (opDefNode.getOriginallyDefinedInModuleNode().getName().equals(modName)) {
+            				opname2arity.put(opDefNode.getName(), opDefNode.getArity());
+            			}
+            		}
+            	}
+                // Override with a user defined Java class for the TLA+ module.
+                // Collects new definitions:
+                final Hashtable<UniqueString, IValue> javaDefs = new Hashtable<UniqueString, IValue>();
+                final Method[] mds = userModule.getDeclaredMethods();
+                for (int j = 0; j < mds.length; j++)
+                {
+                	final Method method = mds[j];
+                    int mdf = method.getModifiers();
+                    if (Modifier.isPublic(mdf) && Modifier.isStatic(mdf))
+                    {
+                        String name = TLARegistry.mapName(method.getName());
+                        UniqueString uname = UniqueString.uniqueStringOf(name);
+						if (method.getAnnotation(TLAPlusOperator.class) != null
+								|| method.getAnnotation(Evaluation.class) != null) {
+							// Skip, handled below with annotation based mechanism.
+							continue;
+						}
+                    	final int acnt = method.getParameterCount();
+                    	final Value val = MethodValue.get(method);
+                        
+                        if (!BuiltInModuleHelper.isBuiltInModule(userModule)) {
+                    		final URL resource = userModule.getResource(userModule.getSimpleName() + ".class");
+                    		// Print success or failure of loading the module override (arity mismatch).
+							final Integer arity = opname2arity.get(uname);
+							if (arity == null || arity != acnt) {
+								MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MISMATCH, uname.toString(),
+										resource.toExternalForm(), val.toString());
+							} else {
+		                        javaDefs.put(uname, val);
+								MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED, uname.toString(),
+										resource.toExternalForm(), val.toString());
+							}
+                        } else {
+                            javaDefs.put(uname, val);
+                        }
+                    }
+                }
+                // Adds/overrides new definitions:
+                //TODO This loop could be merged with the previous loop
+                // by using mods[i].getOpDef(UniqueString) right away
+                // without javaDefns.
+                OpDefNode[] opDefs = mods[i].getOpDefs();
+                for (int j = 0; j < opDefs.length; j++)
+                {
+                    UniqueString uname = opDefs[j].getName();
+                    Object val = javaDefs.get(uname);
+                    if (val != null)
+                    {
+                        opDefs[j].getBody().setToolObject(toolId, val);
+                        this.defns.put(uname, val);
+                    }
+                }
+            }
+        }
+		// Load override definitions through user-provided index class. In other words,
+		// a user creates a class that implements the interface ITLCOverrides.
+		// ITLCOverride defines a single method that returns an array of classes which
+		// define Java overrides (this approach is simpler and faster than scanning
+		// the complete classpath). To load user-provided index classes, pass the
+        // -Dtlc2.overrides.TLCOverrides property with a list of index classes
+        // separated by the system's path separator (":", ";").  If no property is given,
+        // the default is to load the first class on the classpath with name tlc2.overrides.TLCOverrides
+        // that implements tlc2.overrides.ITLCOverrides.  This is usually the tlc2.overrides.TLCOverrides
+        // provided by the CommunityModules.
+        boolean hasCallableValue = false;
+		final String tlcOverrides = TLCBuiltInOverrides.class.getName() + File.pathSeparator
+				+ System.getProperty("tlc2.overrides.TLCOverrides", "tlc2.overrides.TLCOverrides");
+		for (String ovrde : tlcOverrides.split(File.pathSeparator)) {
+			final Class<?> idx = this.tlaClass.loadClass(ovrde);
+			if (idx != null && ITLCOverrides.class.isAssignableFrom(idx)) {
+				try {
+					final ITLCOverrides index = (ITLCOverrides) idx.newInstance();
+					final Class<?>[] candidateClasses = index.get();
+					for (Class<?> c : candidateClasses) {
+						final Method[] candidateMethods = c.getDeclaredMethods();
+						LOOP: for (Method m : candidateMethods) {
+							
+							
+							final Evaluation evaluation = m.getAnnotation(Evaluation.class);
+							if (evaluation != null) {
+								final ModuleNode moduleNode = modSet.get(evaluation.module());
+								if (moduleNode == null) {
+									if (evaluation.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
+											evaluation.module() + "!" + evaluation.definition(),
+											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
+									continue LOOP;
+								}
+								final OpDefNode opDef = moduleNode.getOpDef(evaluation.definition());
+								if (opDef == null) {
+									if (evaluation.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
+											evaluation.module() + "!" + evaluation.definition(),
+											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
+									continue LOOP;
+								}
+								
+								// Either load the first EvaluatingValue or combine multiple EvaluatingValues for this operator into
+								// a PriorityEvaluatingValue that -given by the EVs priority- keeps evaluating every EV until one returns
+								// a Value.
+								final Object toolObject = opDef.getBody().getToolObject(toolId);
+								if (toolObject instanceof EvaluatingValue) {
+									final Value val = new PriorityEvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef, (EvaluatingValue) toolObject);
+									opDef.getBody().setToolObject(toolId, val);
+				                    this.defns.put(evaluation.definition(), val);
+								} else if (toolObject instanceof PriorityEvaluatingValue) {
+									final PriorityEvaluatingValue mev = (PriorityEvaluatingValue) toolObject;
+									mev.add(new EvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef));
+								} else {
+									final Value val = new EvaluatingValue(m, evaluation.minLevel(), evaluation.priority(), opDef);
+									opDef.getBody().setToolObject(toolId, val);
+				                    this.defns.put(evaluation.definition(), val);
+								}
+			                    
+								// Print success of loading the module override.
+			                    if (!evaluation.silent()) {
+			                    	MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
+			                    			evaluation.module() + "!" + evaluation.definition(),
+			                    			c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
+			                    }
+			                    
+			                    // continue with next method (don't try to also load Execution annotation below).
+			                    continue LOOP;
+							}
+							
+							final TLAPlusCallable jev = m.getAnnotation(TLAPlusCallable.class);
+							if (jev != null) {
+								
+								final ModuleNode moduleNode = modSet.get(jev.module());
+								if (moduleNode == null) {
+									if (jev.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
+											jev.module() + "!" + jev.definition(),
+											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
+									continue LOOP;
+								}
+								final OpDefNode opDef = moduleNode.getOpDef(jev.definition());
+								if (opDef == null) {
+									if (jev.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
+											jev.module() + "!" + jev.definition(),
+											c.getResource(c.getSimpleName() + ".class").toExternalForm(), "<Java Method: " + m + ">");
+									continue LOOP;
+								}
+								
+								final Value val = new CallableValue(m, jev.minLevel(), opDef);
+								opDef.getBody().setToolObject(toolId, val);
+			                    this.defns.put(jev.definition(), val);
+			                    hasCallableValue = true;
+			                    
+								// Print success of loading the module override.
+								MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
+										jev.module() + "!" + jev.definition(),
+										c.getResource(c.getSimpleName() + ".class").toExternalForm(), val.toString());
+			                    
+			                    // continue with next method (don't try to also load Execution annotation below).
+			                    continue LOOP;
+							}
+							
+							final TLAPlusOperator opOverrideCandidate = m.getAnnotation(TLAPlusOperator.class);
+							if (opOverrideCandidate != null) {
+								final ModuleNode moduleNode = modSet.get(opOverrideCandidate.module());
+								if (moduleNode == null) {
+									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MODULE_MISMATCH,
+											opOverrideCandidate.identifier(), opOverrideCandidate.module(), m.toString());
+									continue LOOP;
+								}
+								final OpDefNode opDef = moduleNode.getOpDef(opOverrideCandidate.identifier());
+								if (opDef == null) {
+									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_IDENTIFIER_MISMATCH,
+											opOverrideCandidate.identifier(), opOverrideCandidate.module(), m.toString());
+									continue LOOP;
+								}
+
+								final Value val = MethodValue.get(m, opOverrideCandidate.minLevel());
+								if (opDef.getArity() != m.getParameterCount()) {
+									if (opOverrideCandidate.warn()) MP.printWarning(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_MISMATCH,
+											opDef.getName().toString(), c.getName(), val.toString());
+									continue LOOP;
+								} else {
+									if (opOverrideCandidate.warn()) MP.printMessage(EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE_LOADED,
+											opDef.getName().toString(), c.getName(),
+											val instanceof MethodValue ? val.toString() : val.getClass().getName()); // toString of non-MethodValue instances can be expensive.
+								}
+
+								opDef.getBody().setToolObject(toolId, val);
+								this.defns.put(opOverrideCandidate.identifier(), val);
+							}
+						}
+					}
+				} catch (InstantiationException | IllegalAccessException e) {
+					// TODO Specific error code.
+					Assert.fail(EC.GENERAL);
+					return hasCallableValue;
+				}
+	        }
+		}
+		return hasCallableValue;
+   }
+    
 	/**
 	 * Processes the constants of a dynamically generated TLA+ module `S`.
 	 * 
@@ -2186,7 +2508,9 @@ public class SpecProcessor implements ValueConstants, ToolGlobals {
 		return defns;
 	}
 
-	public java.util.List<ExprNode> getPostConditionSpecs() {
-		return this.specObj.getPostConditionSpecs();
+	public java.util.List<Action> getPostConditionSpecs() {
+		final java.util.List<Action> result = new ArrayList<>(this.specObj.getPostConditionSpecs());
+		result.addAll(possiblePostConditions);
+		return result;
 	}
 }

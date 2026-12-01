@@ -176,24 +176,56 @@ public abstract class Value implements ValueConstants, Serializable, IValue {
             SetDiffValue diff = (SetDiffValue)this;
             return diff.elements().nextElement() == null;
           }
+        // THEOREM ESE_FcnSetEmpty ==
+        //   ASSUME NEW S, NEW T
+        //   PROVE  [S -> T] = {} <=> (S # {} /\ T = {})
+        //
+        // [{} -> T] is { <<>> } for every T, which is why the empty domain rules
+        // out the empty set instead of implying it.
         case SETOFFCNSVALUE:
           {
             SetOfFcnsValue fcns = (SetOfFcnsValue)this;
-            return fcns.elements().nextElement() == null;
+            return !fcns.domain.isEmpty() && fcns.range.isEmpty();
           }
+        // THEOREM ESE_RcdSetEmpty ==
+        //   ASSUME NEW S, NEW T
+        //   PROVE  [n1 : S, n2 : T] = {} <=> (S = {} \/ T = {})
         case SETOFRCDSVALUE:
           {
             SetOfRcdsValue srv = (SetOfRcdsValue)this;
-            return srv.elements().nextElement() == null;
+            for (int i = 0; i < srv.values.length; i++) {
+              if (srv.values[i].isEmpty()) { return true; }
+            }
+            // return false would still be correct even if TLA+ allowed constructing/
+            // an empty set of records, because such a set would be equal to { <<>> }.
+            return false;
           }
+        // THEOREM ESE_TupleSetEmpty ==
+        //   ASSUME NEW S, NEW T
+        //   PROVE  S \X T = {} <=> (S = {} \/ T = {})
         case SETOFTUPLESVALUE:
           {
             SetOfTuplesValue stv = (SetOfTuplesValue)this;
-            return stv.elements().nextElement() == null;
+            for (int i = 0; i < stv.sets.length; i++) {
+              if (stv.sets[i].isEmpty()) { return true; }
+            }
+            // return false would still be correct even if TLA+ allowed constructing/
+            // an empty product, because such a product would be equal to { <<>> }.
+            return false;
           }
+        // THEOREM ESE_SubsetNonEmpty ==
+        //   ASSUME NEW S
+        //   PROVE  SUBSET S # {}
+        //
+        // SUBSET S always contains {}, whereas a k-subset can be empty.
+        //
+        // THEOREM KSubsetTooLargeEmpty == kSubset(4, 1..3) = {}
+        // THEOREM KSubsetNegativeEmpty == kSubset(-1, 1..3) = {}
         case SUBSETVALUE:
           {
-            // SUBSET S is never empty.  (It always contains {}.)
+            if (this instanceof KSubsetValue) {
+              return ((KSubsetValue) this).hasNoElements();
+            }
             return false;
           }
         case UNIONVALUE:
@@ -205,6 +237,13 @@ public abstract class Value implements ValueConstants, Serializable, IValue {
           {
             SetPredValue spv = (SetPredValue)this;
             return spv.elements().nextElement() == null;
+          }
+        // An overridden value such as Nat, Int, or Seq(S) cannot be enumerated,
+        // which is why the module that defines it has to answer this.
+        case USERVALUE:
+          {
+            UserValue uv = (UserValue)this;
+            return uv.userObj.isEmpty();
           }
         default:
           Assert.fail("Shouldn't call isEmpty() on value " + Values.ppr(this.toString()), getSource());
@@ -366,6 +405,11 @@ public abstract class Value implements ValueConstants, Serializable, IValue {
         if (hasSource()) { throw FingerprintException.getNewHead(this, e); }
         else { throw e; }
       }
+  }
+
+  /* Write this value as an operand of \cup, \cap, or \. */
+  public StringBuffer toStringForCupCapDiff(StringBuffer sb, int offset, boolean swallow) {
+    return this.toString(sb, offset, swallow);
   }
   
 	public TLCVariable toTLCVariable(final TLCVariable variable, Random rnd) {

@@ -5,8 +5,7 @@ LOCAL INSTANCE TLCExt
 LOCAL INSTANCE Sequences
 LOCAL INSTANCE SequencesExt
 
-LOCAL _TLAPlusCounterExampleFile ==
-    "CounterExample.tla"
+CONSTANT _TLAPlusCounterExampleFile
 
 LOCAL _TLAPlusCounterExampleModule ==
 	LET ModuleName == ReplaceFirstSubSeq("", ".tla", _TLAPlusCounterExampleFile) IN
@@ -16,8 +15,8 @@ LOCAL _TLAPlusCounterExampleModule ==
     ToString(CounterExample) \o 
     "\n\n===="
 
-LOCAL _TLAPlusCounterExample ==
-    IF CounterExample.state = {} THEN TRUE ELSE
+_TLAPlusCounterExample ==
+    IF CounterExample.state = {} \/ ("console" \in DOMAIN CounterExample /\ CounterExample["console"] = FALSE) THEN TRUE ELSE
         /\ Serialize(_TLAPlusCounterExampleModule,
     			_TLAPlusCounterExampleFile,
     			[

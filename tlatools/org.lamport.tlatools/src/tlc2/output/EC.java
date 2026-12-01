@@ -1,5 +1,9 @@
 package tlc2.output;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -68,6 +72,9 @@ public interface EC
     public static final int TLC_NESTED_EXPRESSION = 2103;
     public static final int TLC_ASSUMPTION_FALSE = 2104;
     public static final int TLC_ASSUMPTION_EVALUATION_ERROR = 2105;
+    public static final int TLC_POSTCONDITION_FALSE = 2404;
+    public static final int TLC_POSTCONDITION_EVALUATION_ERROR = 2405;
+    public static final int TLC_POSSIBLE_UNWITNESSED = 2780;
     public static final int TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL = 2106;
 
     public static final int TLC_INVARIANT_VIOLATED_INITIAL = 2107;
@@ -220,6 +227,7 @@ public interface EC
     public static final int CFG_TWICE_KEYWORD = 5004;
     public static final int CFG_EXPECT_ID = 5005;
     public static final int CFG_EXPECTED_SYMBOL = 5006;
+    public static final int CFG_LEXICAL_ERROR = 5007;
     public static final int TLC_MODE_MC = 2187;
     public static final int TLC_MODE_MC_DFS = 2271;
     public static final int TLC_MODE_SIMU = 2188;
@@ -238,6 +246,22 @@ public interface EC
     public static final int TLC_CHECKPOINT_END = 2196;
     public static final int TLC_CHECKPOINT_RECOVER_START = 2197;
     public static final int TLC_CHECKPOINT_RECOVER_END = 2198;
+    /**
+     * Recovery continued with a different seed, fingerprint, or worker count than
+     * the one stored in the checkpoint. Results may be unreliable.
+     */
+    public static final int TLC_CHECKPOINT_RECOVER_SETTINGS_MISMATCH = 2285;
+    /**
+     * Checkpoint settings metadata is missing required fields, or is truncated
+     * or malformed. Recovery continued because the metadata could not be
+     * checked.
+     */
+    public static final int TLC_CHECKPOINT_RECOVER_SETTINGS_UNVERIFIABLE = 2286;
+    /**
+     * The checkpoint was created by a different TLC revision. Cross-version
+     * recovery is not supported; recovery continued anyway.
+     */
+    public static final int TLC_CHECKPOINT_RECOVER_REVISION_MISMATCH = 2287;
     public static final int TLC_STATS = 2199;
     public static final int TLC_STATS_DFID = 2204;
     public static final int TLC_STATS_SIMU = 2210;
@@ -321,6 +345,9 @@ public interface EC
     public static final int TLC_CANT_HANDLE_CONJUNCT = 2239;
     public static final int TLC_CANT_HANDLE_TOO_MANY_NEXT_STATE_RELS = 2240;
     public static final int TLC_CONFIG_PROPERTY_NOT_CORRECTLY_DEFINED = 2241;
+    public static final int TLC_CONFIG_PROPERTY_ACTION_LEVEL = 2272;
+    public static final int TLC_CONFIG_PROPERTY_ACTION_LEVEL_SQUARE_A_SUB_V = 2273;
+    public static final int TLC_CONFIG_PROPERTY_ACTION_LEVEL_ANGLE_A_SUB_V = 2274;
     public static final int TLC_CONFIG_OP_ARITY_INCONSISTENT = 2242;
     public static final int TLC_CONFIG_NO_STATE_TYPE = 2243;
     public static final int TLC_CANT_HANDLE_REAL_NUMBERS = 2244;
@@ -411,6 +438,9 @@ public interface EC
 	        	
 	        case TLC_ASSUMPTION_FALSE:
 	        case TLC_ASSUMPTION_EVALUATION_ERROR:
+	        case TLC_POSTCONDITION_FALSE:
+	        case TLC_POSTCONDITION_EVALUATION_ERROR:
+	        case TLC_POSSIBLE_UNWITNESSED:
 	            return VIOLATION_ASSUMPTION;
 	        
 	        case TLC_VALUE_ASSERT_FAILED:
@@ -439,10 +469,20 @@ public interface EC
 	        case TLC_CANT_HANDLE_CONJUNCT:
 	        case TLC_CANT_HANDLE_TOO_MANY_NEXT_STATE_RELS:
 	        case TLC_CONFIG_PROPERTY_NOT_CORRECTLY_DEFINED:
+	        case TLC_CONFIG_PROPERTY_ACTION_LEVEL:
+	        case TLC_CONFIG_PROPERTY_ACTION_LEVEL_SQUARE_A_SUB_V:
+	        case TLC_CONFIG_PROPERTY_ACTION_LEVEL_ANGLE_A_SUB_V:
 	        case TLC_CONFIG_OP_ARITY_INCONSISTENT:
 	        case TLC_CONFIG_NO_STATE_TYPE:
 	        case TLC_CANT_HANDLE_REAL_NUMBERS: // might also be in the spec
 	        case TLC_NO_MODULES:
+	        case CFG_ERROR_READING_FILE:
+	        case CFG_GENERAL:
+	        case CFG_MISSING_ID:
+	        case CFG_TWICE_KEYWORD:
+	        case CFG_EXPECT_ID:
+	        case CFG_EXPECTED_SYMBOL:
+	        case CFG_LEXICAL_ERROR:
 	        	return ERROR_CONFIG_PARSE;
 	        	
 	        case TLC_PARSING_FAILED2:
@@ -461,5 +501,36 @@ public interface EC
 		public static boolean exitStatusToCrash(final int exitStatus) {
 			return !knownExitValues.contains(exitStatus);
 		}
+    }
+
+    /**
+     * Returns {@code true} if {@code code} is a known TLC error/message code
+     * declared as a {@code public static final int} field in this interface.
+     */
+    static boolean isKnownCode(final int code) {
+        return KnownCodes.ALL.contains(code);
+    }
+
+    /** 
+     * Lazy holder for the set of all known EC codes, built once via reflection. 
+     * NOTE: Ideally, we should refactor TLC and introduce an enumeration of all the codes. However,
+     * it would result in multiple changes all over the codebase.
+     */
+    final class KnownCodes {
+        static final Set<Integer> ALL;
+        static {
+            final HashSet<Integer> s = new HashSet<>();
+            for (final Field f : EC.class.getDeclaredFields()) {
+                if (f.getType() == int.class && Modifier.isStatic(f.getModifiers())) {
+                    try { 
+                        s.add(f.getInt(null)); 
+                    } catch (final IllegalAccessException exc) {
+                        exc.printStackTrace();
+                    }
+                }
+            }
+            ALL = Collections.unmodifiableSet(s);
+        }
+        private KnownCodes() {}
     }
 }

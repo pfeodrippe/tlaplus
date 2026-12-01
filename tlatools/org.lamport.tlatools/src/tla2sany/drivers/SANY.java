@@ -5,13 +5,17 @@ package tla2sany.drivers;
 
 import java.io.PrintStream;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import tla2sany.explorer.Explorer;
 import tla2sany.explorer.ExplorerQuitException;
 import tla2sany.linter.Linter;
 import tla2sany.modanalyzer.ParseUnit;
 import tla2sany.modanalyzer.SpecObj;
+import tla2sany.semantic.ErrorCode;
 import tla2sany.output.LogLevel;
 import tla2sany.output.OutErrSanyOutput;
 import tla2sany.output.SanyOutput;
@@ -20,6 +24,7 @@ import tla2sany.parser.ParseException;
 import tla2sany.semantic.AbortException;
 import tla2sany.semantic.Context;
 import tla2sany.semantic.Errors;
+import tla2sany.semantic.Errors.ErrorDetails;
 import tla2sany.semantic.ExternalModuleTable;
 import tla2sany.semantic.Generator;
 import tla2sany.semantic.ModuleNode;
@@ -61,10 +66,6 @@ public class SANY {
   public static String version = 
     "Version 2.2 created " + modDate ; 
 
-  private static boolean doParsing          = true;  
-    // true <=> parsing should be done
-    //          currently there is no way to turn this off
-
   private static boolean doSemanticAnalysis = true;  
     // true <=> semantic analysis should be done
     //          default is true; turned OFF by -S switch
@@ -87,9 +88,26 @@ public class SANY {
     //          return value
 
   /**
-   * Use {@link SANY#frontEndMain(SpecObj, String, SanyOutput)} instead for
-   * greater control of output. This method will print all human-readable log
-   * messages to the provided syserr parameter. It cannot be null.
+   * The default setting of whether to validate the root module's PlusCal
+   * translation and warn if it is out of sync.
+   */
+  private static final boolean doValidatePCalTranslationDefault = true;
+
+  /**
+   * Set of message codes to silence by default
+   */
+  private static final Set<ErrorCode> defaultSuppressedCodes = Set.of();
+
+  /**
+   * Set of message codes to elevate to errors by default
+   */
+  private static final Set<ErrorCode> defaultMessagesAsErrorCodes = Set.of();
+
+  /**
+   * Use {@link SANY#frontEndMain(SpecObj, String, SanyOutput, SanySettings)}
+   * instead for greater control of output and settings. This method will
+   * print all human-readable log messages to the provided syserr parameter.
+   * The syserr parameter cannot be null.
    */
   @Deprecated
   public static final int frontEndMain(
@@ -100,75 +118,148 @@ public class SANY {
   }
 
   /**
-   * The SANY.frontEndMain method Processes an entire TLA+ spec
-   * that starts in the file named in "filename", including all files
-   * it refers to directly or indirectly in EXTENDS or INSTANCE
-   * constructs.  "fileName" is relative to the current directory.  It
-   * is expected to end with the extension ".tla"; if it does not,
-   * then ".tla" is appended before processing it.
-   *
-   * This method does (1) parsing, (2) semantic analysis, and (3)
-   * level-checking, and returns a Specification object, which is the
-   * root of the semantic graph of the specification.
-   *
-   * It also sends progress indications and other log messages to the
-   * {@link SanyOutput} parameter. Errors and warnings (along with machine-
-   * readable metadata) are furthermore saved to an {@link Errors} instance
-   * for later processing. If no human-readable log output is desired, a
-   * {@link tla2sany.output.SilentSanyOutput} instance should be provided.
-   *
-   * This method returns a Specification object, even if warnings,
-   * errors, or aborts occurred during processing.  (But the
-   * Specification may be incomplete, in that not all modules or
-   * definitions are processed.)
-   *
-   * The Specification object returned must be queried by the caller
-   * using getErrorLevel() to see what level of problems, if any,
-   * occurred during the three phases.  Any value from getErrorLevel()
-   * other than 0 is fatal, and the caller should not use the
-   * specification object any more.
-   *
-   * This method throws a FrontEndException if an unexpected runtime
-   * error occurs in the FrontEnd.  This exception is NOT thrown for
-   * ordinary Warning, Error, or Abort conditions detected during
-   * processing--those are reported in the returned specification
-   * object, which must be checked as described above.
+   * Use {@link SANY#parse(SpecObj, String, SanyOutput, SanySettings)}
+   * instead for greater control of output and settings.
    */
+  @Deprecated
   public static final int frontEndMain(
                              SpecObj spec, 
                              String fileName, 
                              SanyOutput out) throws FrontEndException {
+    SanySettings settings = new SanySettings(
+        doStrictErrorCodes,
+        doSemanticAnalysis,
+        doLevelChecking,
+        doLinting,
+        doValidatePCalTranslationDefault,
+        defaultSuppressedCodes,
+        defaultMessagesAsErrorCodes
+      );
+    return parse(spec, fileName, out, settings).code();
+  }
+
+  /**
+   * This method processes an entire TLA+ spec that starts in the file named
+   * in the "fileName" parameter, including all files it refers to directly
+   * or indirectly in EXTENDS or INSTANCE constructs. "fileName" is relative
+   * to the current working directory. It is expected to end with the
+   * extension ".tla"; if it does not, then ".tla" is appended.
+   *
+   * This method does (1) syntax parsing, (2) semantic analysis, (3) level-
+   * checking, and (4) linting; it modifies the spec object in place to form
+   * the root of the semantic graph of the specification. The later parser
+   * phases can be optionally disabled using the {@link SanySetting} object.
+   *
+   * This method sends progress indications and other log messages to the
+   * {@link SanyOutput} parameter. Errors and warnings (along with machine-
+   * readable metadata) are furthermore saved to an {@link Errors} instance
+   * in the spec object for later processing. If no human-readable log output
+   * is desired, a {@link tla2sany.output.SilentSanyOutput} instance should
+   * be provided.
+   *
+   * For backwards compatibility reasons, detecting & handling the possible
+   * error cases of this method is somewhat complicated. First of all, this
+   * method returns a {@link SanyExitCode} instance. If this is any other
+   * value than {@link SanyExitCode#OK}, there has been a failure and the
+   * spec object cannot be used. Secondly, this method can throw a
+   * {@link FrontEndException} if the error is particularly bad, which must
+   * be caught & handled by the caller; in this case the spec object also
+   * cannot be used. You might expect that when this method returns
+   * {@link SanyExitCode#OK} you are in the clear, but unfortunately this is
+   * not so. In this case you should call {@link SpecObj#getErrorLevel()} to
+   * see whether it is nonzero. If it is nonzero, spec again cannot be used.
+   * However, if it is zero, then you should also check {@link SpecObj#getParseErrors()}
+   * and {@link SpecObj#getSemanticErrors()} by calling the {@link Errors#isSuccess()}
+   * method on each. If these are both true, then at that point you can be
+   * assured that the spec object is ready for use.
+   *
+   * This method throws a {@link FrontEndException} if an unexpected runtime
+   * error occurs during parsing. This exception is NOT thrown for ordinary
+   * {@link tla2sany.semantic.ErrorCode.ErrorLevel.WARNING} or
+   * {@link tla2sany.semantic.ErrorCode.ErrorLevel.ERROR} occurrences, which
+   * are reported through the {@link Errors} instances as explained above.
+   */
+  public static final SanyExitCode parse(
+                             SpecObj spec, 
+                             String fileName, 
+                             SanyOutput out,
+                             SanySettings settings) throws FrontEndException {
     try {
       // **** Initialize the global environment
       frontEndInitialize();
     
       // **** Parsing 
-      if (doParsing) frontEndParse(spec, out);
+      frontEndParse(spec, out, settings);
     
       // **** Semantic analysis and level checking
-      if (doSemanticAnalysis) 
-            {frontEndSemanticAnalysis(spec, out, doLevelChecking);} ;
+      if (settings.doSemanticAnalysis) {
+        frontEndSemanticAnalysis(spec, out, settings);
 
-      // **** Semantic analysis and level checking
-      if (doLinting) 
-            {frontEndLinting(spec, out); } ;
-
+        // **** Linting
+        if (settings.doLevelChecking && SanyExitCode.OK == SanyExitCode.fromCode(spec.getErrorLevel()) && settings.doLinting) {
+          final int warnsBefore = spec.semanticErrors.getWarningDetails().size();
+          frontEndLinting(spec, out);
+          // Print linting warnings, respecting suppressed/elevated codes.
+          final List<ErrorDetails> allWarnings = spec.semanticErrors.getWarningDetails();
+          final List<ErrorDetails> lintingWarnings = allWarnings.subList(warnsBefore, allWarnings.size());
+          final boolean errorElevated = reportMessages(out, filterVisibleMessages(lintingWarnings, settings), settings);
+          if (errorElevated) {
+            spec.errorLevel = SanyExitCode.SEMANTIC_ANALYSIS_OR_LEVEL_CHECKING_FAILURE.code();
+          }
+        }
+      }
     }
     catch (ParseException pe) {
-      return -1;
+      return SanyExitCode.ERROR;
     }
     catch (SemanticException se) {
-      return -1;
+      return SanyExitCode.ERROR;
     }
     catch (Exception e) {
       out.log(LogLevel.ERROR, e.toString());
       throw new FrontEndException(e);
     }
-    if (doStrictErrorCodes) {
-      return spec.errorLevel;
-    } else {
-      return 0;
+
+    return settings.doStrictErrorCodes
+        ? SanyExitCode.fromCode(spec.getErrorLevel())
+        : SanyExitCode.OK;
+  }
+
+  /**
+   * Checks if a message should be treated as an error.
+   */
+  private static boolean isMessageElevated(ErrorDetails message, SanySettings settings) {
+    return settings.messagesAsErrorCodes.contains(message.getCode());
+  }
+
+  /**
+   * Filters the visible messages based on the settings.
+   */
+  private static List<ErrorDetails> filterVisibleMessages(List<ErrorDetails> messages, SanySettings settings) {
+    return messages.stream()
+        .filter(w -> !settings.suppressedCodes.contains(w.getCode()))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * Reports the messages to the output. Returns true if any elevated messages were encountered.
+   */
+  private static boolean reportMessages(SanyOutput out, List<ErrorDetails> messages, SanySettings settings) {
+    boolean errorElevated = false;
+    // Print non-elevated messages first.
+    for (ErrorDetails message : messages) {
+      if (!isMessageElevated(message, settings)) {
+        out.log(LogLevel.WARNING, "%s\n\n\n", message);
+      }
     }
+    // Print elevated messages as errors.
+    for (ErrorDetails message : messages) {
+      if (isMessageElevated(message, settings)) {
+        out.log(LogLevel.ERROR, "Warning treated as error: %s\n\n\n", message);
+        errorElevated = true;
+      }
+    }
+    return errorElevated;
   }
 
   /** 
@@ -179,7 +270,7 @@ public class SANY {
   } // frontEndInitialize
 
   /**
-   * Use {@link SANY#frontEndParse(SpecObj, SanyOutput)} instead for greater
+   * Use {@link SANY#frontEndParse(SpecObj, SanyOutput, SanySettings)} instead for greater
    * control of output.
    */
   @Deprecated
@@ -195,7 +286,7 @@ public class SANY {
   }
 
   /**
-   * Use {@link SANY#frontEndParse(SpecObj, SanyOutput, boolean)} instead for greater
+   * Use {@link SANY#frontEndParse(SpecObj, SanyOutput, SanySettings)} instead for greater
    * control of output.
    */
   @Deprecated
@@ -204,7 +295,29 @@ public class SANY {
     frontEndParse(spec, new SimpleSanyOutput(sysErr, LogLevel.INFO), validatePCalTranslation);
   }
 
-  public static void frontEndParse(SpecObj spec, SanyOutput out, boolean validatePCalTranslation) 
+  /**
+   * Use {@link SANY#frontEndParse(SpecObj, SanyOutput, SanySettings)} instead.
+   */
+  @Deprecated
+  public static void frontEndParse(SpecObj spec, SanyOutput out, boolean validatePCalTranslation)
+  throws ParseException {
+    SanySettings settings = new SanySettings(
+      doStrictErrorCodes,
+      doSemanticAnalysis,
+      doLevelChecking,
+      doLinting,
+      validatePCalTranslation,
+      defaultSuppressedCodes,
+      defaultMessagesAsErrorCodes
+    );
+
+    frontEndParse(spec, out, settings);
+  }
+
+  /**
+   * Parses the specification.
+   */
+  public static void frontEndParse(SpecObj spec, SanyOutput out, SanySettings settings)
   throws ParseException {
       /***********************************************************************
        * Modified on 12 May 2008 by LL to remove "throws AbortException",     *
@@ -214,32 +327,36 @@ public class SANY {
       try 
       {
           // Actual parsing method called from inside loadSpec()
-          if (!spec.loadSpec(spec.getFileName(), spec.parseErrors, validatePCalTranslation, out)) 
-          {
-              // dead code SZ 02. Aug 2009
-              /*
-        spec.parseErrors.addError(
-            Location.nullLoc,
-            "Parsing failed; semantic analysis not started");
-               */
+          spec.loadSpec(spec.getFileName(), spec.parseErrors, settings.validatePCalTranslation, out);
+
+          List<ErrorDetails> warnings = spec.parseErrors.getWarningDetails();
+          // Filter and display warnings, respecting suppressed/elevated codes.
+          final List<ErrorDetails> visibleWarnings = filterVisibleMessages(warnings, settings);
+          if (!visibleWarnings.isEmpty()) {
+            out.log(LogLevel.WARNING, "Warnings (%d) during syntax parsing of %s:\n\n", visibleWarnings.size(), spec.getFileName());
+            final boolean errorElevated = reportMessages(out, visibleWarnings, settings);
+            if (errorElevated) {
+              spec.errorLevel = SanyExitCode.SYNTAX_PARSING_FAILURE.code();
+            }
           }
 
           if (!spec.parseErrors.isSuccess()) 
           {
               out.log(LogLevel.ERROR, spec.parseErrors.toString());
               // indicate fatal error during parsing phase
-              spec.errorLevel = 2;
+              spec.errorLevel = SanyExitCode.SYNTAX_PARSING_FAILURE.code();
               throw new ParseException(); 
           }
       }
-      // TODO
       catch (ParseException e) 
       {
           // get here if either the TLAPlusParser.parse() threw a ParseException or spec.ParseErrors was not empty
+          spec.errorLevel = SanyExitCode.SYNTAX_PARSING_FAILURE.code();
           throw new ParseException();
       }
       catch (Exception e) 
       {
+          spec.errorLevel = SanyExitCode.SYNTAX_PARSING_FAILURE.code();
           out.log(LogLevel.ERROR, "\nFatal errors while parsing TLA+ spec in file %s\n", spec.getFileName());
           out.log(LogLevel.ERROR, e.toString());
           out.log(LogLevel.ERROR, spec.parseErrors.toString());
@@ -249,7 +366,7 @@ public class SANY {
   } //
 
   /**
-   * Use {@link SANY#frontEndSemanticAnalysis(SpecObj, SanyOutput, boolean)}
+   * Use {@link SANY#frontEndSemanticAnalysis(SpecObj, SanyOutput, SanySettings)}
    * for greater control over output.
    */
   @Deprecated
@@ -260,9 +377,32 @@ public class SANY {
     frontEndSemanticAnalysis(spec, new SimpleSanyOutput(syserr, LogLevel.INFO), levelCheck);
   }
 
+  /**
+   * Use {@link SANY#frontEndSemanticAnalysis(SpecObj, SanyOutput, SanySettings)} instead.
+   */
+  @Deprecated
   public static void frontEndSemanticAnalysis(SpecObj spec,
                                               SanyOutput out,
                                               boolean levelCheck) 
+  throws SemanticException {
+    SanySettings settings = new SanySettings(
+      doStrictErrorCodes,
+      doSemanticAnalysis,
+      levelCheck,
+      doLinting,
+      doValidatePCalTranslationDefault,
+      defaultSuppressedCodes,
+      defaultMessagesAsErrorCodes
+    );
+    frontEndSemanticAnalysis(spec, out, settings);
+  }
+
+  /**
+   * Performs semantic analysis on the specification.
+   */
+  public static void frontEndSemanticAnalysis(SpecObj spec,
+                                              SanyOutput out,
+                                              SanySettings settings)
   throws SemanticException {
     String      moduleStringName;
     TreeNode    syntaxTreeRoot;
@@ -284,7 +424,7 @@ public class SANY {
         // if semantic analysis has not already been done on this module
         if (externalModuleTable.getContext( UniqueString.uniqueStringOf( moduleStringName)) == null ) {
           parseUnit = (ParseUnit)spec.parseUnitContext.get(moduleStringName);;
-      
+
           // get reference to the syntax tree for the module
           syntaxTreeRoot = parseUnit.getParseTree();
 
@@ -321,7 +461,7 @@ public class SANY {
                                   moduleNode);
   
           // Level check if semantic analysis succeeded and levelCheck is true.
-          if (moduleNode != null && semanticErrors.isSuccess() && levelCheck ) {
+          if (moduleNode != null && semanticErrors.isSuccess() && settings.doLevelChecking ) {
             moduleNode.levelCheck(semanticErrors);
           }
 
@@ -332,12 +472,29 @@ public class SANY {
           }
 
           if (semanticErrors.getNumMessages() > 0) {
-            // TODO: split warnings & errors out into appropriate log level
-            out.log(LogLevel.ERROR, "Semantic errors:\n\n%s", semanticErrors);
+            // Print warnings, respecting suppressed/elevated codes
+            final List<ErrorDetails> allWarnings = semanticErrors.getWarningDetails();
+            final List<ErrorDetails> visibleWarnings = filterVisibleMessages(allWarnings, settings);
+            if (!visibleWarnings.isEmpty()) {
+              out.log(LogLevel.WARNING, "*** Warnings: %d\n", visibleWarnings.size());
+              final boolean errorElevated = reportMessages(out, visibleWarnings, settings);
+              if (errorElevated) {
+                spec.errorLevel = SanyExitCode.SEMANTIC_ANALYSIS_OR_LEVEL_CHECKING_FAILURE.code();
+              }
+            }
+
+            // Print errors at ERROR level.
+            final List<ErrorDetails> errors = semanticErrors.getErrorDetails();
+            if (!errors.isEmpty()) {
+              out.log(LogLevel.ERROR, "Semantic errors:\n\n*** Errors: %d\n", errors.size());
+              for (ErrorDetails error : errors) {
+                out.log(LogLevel.ERROR, "%s\n\n", error);
+              }
+            }
 
             // indicate fatal error during semantic analysis or level-checking
             if ( semanticErrors.getNumErrors() > 0 ) {
-              spec.errorLevel = 4;
+              spec.errorLevel = SanyExitCode.SEMANTIC_ANALYSIS_OR_LEVEL_CHECKING_FAILURE.code();
             } // end if
           } // end if
         } // end if
@@ -361,7 +518,7 @@ public class SANY {
         
         // indicate fatal error during semantic analysis or level-checking
         if ( semanticErrors.getNumErrors() > 0 ) { 
-          spec.errorLevel = 4;
+          spec.errorLevel = SanyExitCode.SEMANTIC_ANALYSIS_OR_LEVEL_CHECKING_FAILURE.code();
         }
       }
       throw new SemanticException(e);
@@ -398,6 +555,17 @@ public class SANY {
           "'2' Error during parsing.\n" +
           "'4' Error during semantic analysis or level-checking.", true));
       variant.add(new UsageGenerator.Argument(
+          "-suppressMessages", "codes",
+          "Suppress specific messages; comma-separated list of message codes.\n" +
+          "Suppressed messages are not printed and do not cause SANY to fail.\n" + 
+          "Errors cannot be suppressed.\n " +
+          "Message codes can be found in https://github.com/tlaplus/tlaplus/blob/master/tlatools/org.lamport.tlatools/src/tla2sany/semantic/ErrorCode.java#L38", true));
+      variant.add(new UsageGenerator.Argument(
+          "-messagesAsErrors", "codes",
+          "Treat specific message codes as errors; comma-separated list of message codes.\n" +
+          "When triggered, SANY exits with failure.\n" +
+          "Message codes can be found in https://github.com/tlaplus/tlaplus/blob/master/tlatools/org.lamport.tlatools/src/tla2sany/semantic/ErrorCode.java#L38", true));
+      variant.add(new UsageGenerator.Argument(
           "-d", "Opens the semantic graph explorer prompt. The prompt accepts the following commands:\n" +
           "'cst' Prints out the concrete syntax tree.\n" +
           "'dot' Emits the semantic graph to a ModuleName.dot file in the DOT graph" +
@@ -428,10 +596,23 @@ public class SANY {
    * ExternalModuleTable.
    */
   public static void SANYmain(String args[]) {
+    try {
+    	SANYmain0(args);
+    } catch (SANYExitException e) {
+    	System.exit(e.getExitCode());
+    }
+  }
+
+  public static void SANYmain0(String args[]) throws SANYExitException {
     if (args.length == 0) {
       printUsage();
-      System.exit(-1);
+      throw new SANYExitException(SanyExitCode.ERROR, "No arguments provided");
     }
+    // set of message codes to silence; populated by -suppressMessages CLI flag
+    final Set<ErrorCode> suppressedCodes = new HashSet<>();
+
+    // set of message codes to elevate to errors; populated by -messagesAsErrors CLI flag
+    final Set<ErrorCode> messagesAsErrorCodes = new HashSet<>();
 
     int i;
     // Parse and process the command line switches, which are
@@ -453,20 +634,77 @@ public class SANY {
       }
       else if (args[i].toLowerCase().equals("-error-codes"))
            doStrictErrorCodes = true;
+      else if (args[i].toLowerCase().equals("-suppressmessages")) {
+           i++;
+           if (i >= args.length) {
+             ToolIO.out.println("Error: -suppressMessages requires a comma-separated list of codes.");
+             throw new SANYExitException(SanyExitCode.ERROR, "-suppressMessages requires an argument");
+           }
+           for (String token : args[i].split(",")) {
+             token = token.trim();
+             try {
+               final int code = Integer.parseInt(token);
+               final ErrorCode messageCode = ErrorCode.fromStandardValue(code); // validate; throws if unknown
+               if (messageCode.getSeverityLevel() == ErrorCode.ErrorLevel.ERROR) {
+                 ToolIO.out.println("Error: -suppressMessages: code " + token + " is an error and cannot be suppressed.");
+                 throw new SANYExitException(SanyExitCode.ERROR, "-suppressMessages: unsuppressable code: " + token);
+               }
+               suppressedCodes.add(messageCode);
+             } catch (NumberFormatException nfe) {
+               ToolIO.out.println("Error: -suppressMessages: not an integer: " + token);
+               throw new SANYExitException(SanyExitCode.ERROR, "-suppressMessages: not an integer: " + token);
+             } catch (IllegalArgumentException iae) {
+               ToolIO.out.println("Error: -suppressMessages: unknown message code: " + token);
+               throw new SANYExitException(SanyExitCode.ERROR, "-suppressMessages: unknown code: " + token);
+             }
+           }
+      }
+      else if (args[i].toLowerCase().equals("-messagesaserrors")) {
+           i++;
+           if (i >= args.length) {
+             ToolIO.out.println("Error: -messagesAsErrors requires a comma-separated list of codes.");
+             throw new SANYExitException(SanyExitCode.ERROR, "-messagesAsErrors requires an argument");
+           }
+           for (String token : args[i].split(",")) {
+             token = token.trim();
+             try {
+               final int code = Integer.parseInt(token);
+               final ErrorCode errorCode = ErrorCode.fromStandardValue(code); // validate; throws if unknown
+               messagesAsErrorCodes.add(errorCode);
+             } catch (NumberFormatException nfe) {
+               ToolIO.out.println("Error: -messagesAsErrors: not an integer: " + token);
+               throw new SANYExitException(SanyExitCode.ERROR, "-messagesAsErrors: not an integer: " + token);
+             } catch (IllegalArgumentException iae) {
+               ToolIO.out.println("Error: -messagesAsErrors: unknown message code: " + token);
+               throw new SANYExitException(SanyExitCode.ERROR, "-messagesAsErrors: unknown code: " + token);
+             }
+           }
+      }
       else if (args[i].toLowerCase().equals("-help")) {
            printUsage();
-           System.exit(0);
+           return;
       } else {
            ToolIO.out.println("Invalid option: " + args[i]);
            ToolIO.out.println("Try 'SANY -help' for more information.");
-           System.exit(-1);
+           throw new SANYExitException(SanyExitCode.ERROR, "Invalid option: " + args[i]);
       }
     }
 
     if (i == args.length) {
       ToolIO.out.println("At least 1 filename is required.");
       ToolIO.out.println("Try 'SANY -help' for more information.");
-      System.exit(-1);
+      throw new SANYExitException(SanyExitCode.ERROR, "No filename provided");
+    }
+
+    // Check that suppressMessages and messagesAsErrors do not intersect and report an error if they do.
+    Set<ErrorCode> intersection = new HashSet<>(suppressedCodes);
+    intersection.retainAll(messagesAsErrorCodes);
+    if (!intersection.isEmpty()) {
+        ToolIO.out.println("Error: The following codes were set to both -suppressMessages and -messagesAsErrors: " + intersection);
+        throw new SANYExitException(
+            SanyExitCode.ERROR,
+            "Options -suppressMessages and -messagesAsErrors overlap for codes: " + intersection
+        );
     }
 
     final SanyOutput out = new OutErrSanyOutput(
@@ -496,16 +734,25 @@ public class SANY {
       if (FileUtil.createNamedInputStream(args[i], spec.getResolver()) != null) 
       {
           try {
-              int ret = frontEndMain(spec, args[i], out);
-			  if (ret != 0) {
-            	  System.exit(ret);
+              final SanySettings settings = new SanySettings(
+                  SANY.doStrictErrorCodes,
+                  SANY.doSemanticAnalysis,
+                  SANY.doLevelChecking,
+                  SANY.doLinting,
+                  SANY.doValidatePCalTranslationDefault,
+                  suppressedCodes,
+                  messagesAsErrorCodes
+              );
+              final SanyExitCode result = parse(spec, args[i], out, settings);
+              if (result != SanyExitCode.OK) {
+            	  throw new SANYExitException(result, "Frontend returned error code: " + result.code());
               }
             }
             catch (FrontEndException fe) {
               // For debugging
               fe.printStackTrace();   
               out.log(LogLevel.ERROR, fe.toString());
-              System.exit(-1);
+              throw new SANYExitException(SanyExitCode.ERROR, "FrontEndException: " + fe.toString());
             }
 
             if (doDebugging) {
@@ -519,7 +766,7 @@ public class SANY {
       } else 
       {
           out.log(LogLevel.ERROR, "Cannot find the specified file %s.", args[i]);
-          System.exit(-1);
+          throw new SANYExitException(SanyExitCode.ERROR, "Cannot find file: " + args[i]);
       }
     }
   }

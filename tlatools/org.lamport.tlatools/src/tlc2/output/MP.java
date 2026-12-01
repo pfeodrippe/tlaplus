@@ -6,10 +6,12 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.text.DecimalFormat;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.HashSet;
 
+import tla2sany.semantic.ErrorCode;
 import tlc2.TLCGlobals;
 import tlc2.tool.TLCState;
 import tlc2.tool.TLCStateInfo;
@@ -212,10 +214,18 @@ public class MP
 	private static BroadcastMessagePrinterRecorder recorder = new BroadcastMessagePrinterRecorder();
     private final Set warningHistory;
     private static final String CONFIG_FILE_ERROR = "TLC found an error in the configuration file at line %1%\n";
-    private static final SimpleDateFormat SDF = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss"); //$NON-NLS-1$ 
-	private static final DecimalFormat df = new DecimalFormat("###,###.###");
-	
-	private static final java.util.Set<Integer> SUPPRESSED = new HashSet<>();
+    // Thread-safe date/number formatting to avoid races across worker threads.
+    private static final DateTimeFormatter SDF = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    		.withZone(ZoneId.systemDefault()); //$NON-NLS-1$
+	private static final ThreadLocal<DecimalFormat> DF = ThreadLocal.withInitial(() -> new DecimalFormat("###,###.###"));
+
+    // TLC-range message codes
+	private static final java.util.Set<Integer> TLC_SUPPRESSED = new HashSet<>();
+	private static final java.util.Set<Integer> TLC_MESSAGES_AS_ERRORS = new HashSet<>();
+
+    // SANY-range message codes
+	private static final java.util.Set<ErrorCode> SANY_SUPPRESSED = new HashSet<>();
+	private static final java.util.Set<ErrorCode> SANY_MESSAGES_AS_ERRORS = new HashSet<>();
 	
 	/**
 	 * By default, do not run in debug mode which means full stack traces do not
@@ -231,18 +241,98 @@ public class MP
     static
     {
         instance = new MP();
-        
-        final String suppressed = System.getProperty("tlc2.output.MP", "");
-        for (String i : suppressed.split(",")) {
-        	try {
-        		SUPPRESSED.add(Integer.parseInt(i.trim()));
-        	} catch (NumberFormatException ignored) {
-        	}
-		}
     }
     
     public static boolean isSuppressed(int messageCode) {
-    	return SUPPRESSED.contains(messageCode);
+    	return TLC_SUPPRESSED.contains(messageCode);
+    }
+
+    /**
+     * Adds all codes in {@code codes} to the suppressed set. TLC messages whose
+     * code is suppressed are never printed to the console, though they are
+     * still recorded by the {@link BroadcastMessagePrinterRecorder}.
+     */
+    public static void addTlcSuppressed(java.util.Collection<Integer> codes) {
+        TLC_SUPPRESSED.addAll(codes);
+    }
+
+    /**
+     * Returns an unmodifiable view of the set of currently suppressed message
+     * codes. Populated by the {@code -suppressMessages} CLI flag.
+     */
+    public static java.util.Set<Integer> getTlcSuppressedCodes() {
+        return java.util.Collections.unmodifiableSet(TLC_SUPPRESSED);
+    }
+
+    /**
+     * Adds all codes in {@code codes} to the messages-as-errors set. When
+     * {@link #printWarning} is called for a code in this set it causes TLC to 
+     * abort with the associated error code.
+     */
+    public static void addTlcMessagesAsErrors(java.util.Collection<Integer> codes) {
+        TLC_MESSAGES_AS_ERRORS.addAll(codes);
+    }
+
+    /**
+     * Returns {@code true} if messages with {@code messageCode} should be
+     * elevated to errors (i.e. the code was registered via
+     * {@link #addTlcMessagesAsErrors}).
+     */
+    public static boolean isTlcMessageAsError(int messageCode) {
+        return TLC_MESSAGES_AS_ERRORS.contains(messageCode);
+    }
+
+    /**
+     * Returns an unmodifiable view of the set of codes that are currently
+     * configured to be treated as errors. Populated by the
+     * {@code -messagesAsErrors} CLI flag.
+     */
+    public static java.util.Set<Integer> getTlcMessagesAsErrorCodes() {
+        return java.util.Collections.unmodifiableSet(TLC_MESSAGES_AS_ERRORS);
+    }
+
+    /**
+     * Returns an unmodifiable view of the set of currently suppressed SANY
+     * message codes. Populated by the {@code -suppressMessages} CLI flag.
+     */
+    public static java.util.Set<ErrorCode> getSanySuppressedCodes() {
+        return java.util.Collections.unmodifiableSet(SANY_SUPPRESSED);
+    }
+
+    /**
+     * Returns an unmodifiable view of the set of SANY-range codes that are currently
+     * configured to be treated as errors. Populated by the
+     * {@code -messagesAsErrors} CLI flag.
+     */
+    public static java.util.Set<ErrorCode> getSanyMessagesAsErrorCodes() {
+        return java.util.Collections.unmodifiableSet(SANY_MESSAGES_AS_ERRORS);
+    }
+
+    /**
+     * Adds all SANY-range codes in {@code codes} to the suppressed set. Messages whose
+     * code is suppressed are never printed to the console.
+     */
+    public static void addSanySuppressed(java.util.Collection<ErrorCode> codes) {
+        SANY_SUPPRESSED.addAll(codes);
+    }
+
+    /**
+     * Adds all SANY-range codes in {@code codes} to the messages-as-error set.
+     */
+    public static void addSanyMessagesAsErrors(java.util.Collection<ErrorCode> codes) {
+        SANY_MESSAGES_AS_ERRORS.addAll(codes);
+    }
+
+    /**
+     * Clears all per-code message controls ({@link #TLC_SUPPRESSED}, {@link #TLC_MESSAGES_AS_ERRORS},
+     * {@link #SANY_SUPPRESSED}, and {@link #SANY_MESSAGES_AS_ERRORS}).  Intended for use by tests 
+     * to restore MP to a clean state between test cases.
+     */
+     static void resetMessageControl() {
+        TLC_SUPPRESSED.clear();
+        TLC_MESSAGES_AS_ERRORS.clear();
+        SANY_SUPPRESSED.clear();
+        SANY_MESSAGES_AS_ERRORS.clear();
     }
 
     /**
@@ -484,6 +574,18 @@ public class MP
         case EC.TLC_ASSUMPTION_FALSE:
             b.append("Assumption %1% is false.");
             break;
+        case EC.TLC_POSTCONDITION_FALSE:
+            b.append("Postcondition %1% at %2% is false.");
+            break;
+        case EC.TLC_POSSIBLE_UNWITNESSED:
+            b.append("The _POSSIBLE predicate %1% at %2% was never witnessed.\n"
+                    + "Others may be unwitnessed too; only witnessed predicates appear with a\n"
+                    + "non-zero count in the record printed above.\n"
+                    + "See https://explain.tlapl.us/possible-conditions for additional details.");
+            break;
+        case EC.TLC_POSTCONDITION_EVALUATION_ERROR:
+            b.append("Evaluating postcondition %1% at %2% failed.\n%3%");
+            break;
         case EC.TLC_SANY_START:
             b.append("Starting SANY...");
             break;
@@ -529,9 +631,10 @@ public class MP
         	}
             break;
         case EC.TLC_INVARIANT_CONSTANT_LEVEL:
-			b.append(
-					"The invariant %1% is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to %2%. "
-					+ "To assert constant-level formulas in your spec, use ASSUME ConstInv, or to give the assumption a name such as YourAssumption, use ASSUME YourAssumption == ConstInv.");
+		b.append(
+				"The invariant %1% is a constant-level formula (i.e., it contains no variables, primes, or temporal operators) and evaluates to %2%. "
+				+ "To assert constant-level formulas in your spec, use ASSUME ConstInv. If you optionally want to give the assumption a name, write ASSUME YourAssumption == ConstInv instead. "
+				+ "See https://explain.tlapl.us/assumptions-and-invariants for additional details.");
             break;
 
         case EC.TLC_INVARIANT_EVALUATION_FAILED:
@@ -563,7 +666,25 @@ public class MP
             b.append("The following behavior constitutes a counter-example:\n");
             break;
         case EC.TLC_TEMPORAL_PROPERTY_VIOLATED:
-            b.append("Temporal properties were violated.\n");
+			if (parameters.length > 1) {
+				b.append("Temporal properties ");
+				for (int i = 1; i <= parameters.length; i++) {
+					if (i > 1 && i < parameters.length) {
+						b.append(", ");
+					} else if (i == parameters.length) {
+						b.append(parameters.length == 2 ? " and " : ", and ");
+					}
+					b.append("%" + i + "%");
+				}
+				b.append(" were violated.\n");
+			} else if (parameters.length == 1) {
+				b.append("Temporal property %1% was violated.\n");
+			} else {
+				// With issue https://github.com/tlaplus/tlaplus/issues/641 addressed, this
+				// branch should no longer be needed. It is kept as a precaution in case the fix
+				// is incomplete, to avoid crashes occurring before TLC emits a counterexample.
+				b.append("Temporal properties were violated.\n");
+			}
             break;
 
         // this is a TLC bug
@@ -921,25 +1042,24 @@ public class MP
 					+ "where a temporal formula is typically expected. State-level formulas used as PROPERTY "
 					+ "or PROPERTIES are only checked in the initial state. To verify that the formula %1% "
 					+ "holds in all states of every behavior, use INVARIANT %1% instead. Alternatively, "
-					+ "applying the \"always\" temporal operator (□) to the state-level formula %1% changes it "
+					+ "applying the \"always\" temporal operator ([]) to the state-level formula %1% changes it "
 					+ "into a temporal formula, asserting that %1% holds in all states of every behavior. "
 					+ "See https://explain.tlapl.us/invariants-and-properties for additional details.");
 			break;
 		case EC.TLC_CONFIG_NO_SPEC_BUT_PROPERTY:
 			b.append(
-					"Temporal properties (PROPERTY or PROPERTIES) are being verified without a behavior specification "
-					+ "(SPECIFICATION). Only INIT and NEXT have been provided. This is likely to result in (trivial) "
-					+ "counterexamples showing infinite stuttering following the initial state. It is recommended to use "
-					+ "SPECIFICATION Spec, with Spec asserting a suitable fairness constraint (compare Chapter "
-					+ "8, page 87ff of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+					"The stuttering counterexample above may be caused by the absence of a behavior specification "
+					+ "(SPECIFICATION). Only INIT and NEXT have been provided, so TLC permits infinite stuttering. "
+					+ "To rule out such counterexamples, use SPECIFICATION Spec, with Spec asserting a suitable fairness "
+					+ "constraint (compare Chapter 8, page 87ff of Specifying Systems at "
+					+ "https://lamport.azurewebsites.net/tla/book.html).");
 			break;
 		case EC.TLC_CONFIG_NO_FAIRNESS_BUT_LIVE_PROPERTY:
 			b.append(
-					"Temporal properties (PROPERTY or PROPERTIES) are being verified without a fairness constraint "
-					+ "conjoined to the behavior specification %1% defined at %2%. This may lead to trivial counterexamples "
-					+ "in which the system exhibits infinite stuttering immediately after the initial state. To avoid this, "
-					+ "it is recommended to conjoin a suitable fairness constraint to %1% (compare Chapter 8, page 87ff of "
-					+ "Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+					"The stuttering counterexample above may be caused by the absence of a fairness constraint "
+					+ "in the behavior specification %1% defined at %2%. To rule out such counterexamples, conjoin a "
+					+ "suitable fairness constraint to %1% (compare Chapter 8, page 87ff of Specifying Systems at "
+					+ "https://lamport.azurewebsites.net/tla/book.html).");
 			break;
 
         case EC.TLC_EXPECTED_VALUE:
@@ -1136,6 +1256,25 @@ public class MP
         case EC.TLC_CHECKPOINT_RECOVER_END_DFID:
             b.append("Recovery completed. %1% states examined.");
             break;
+        case EC.TLC_CHECKPOINT_RECOVER_SETTINGS_MISMATCH:
+            b.append("Recovering this checkpoint with different settings can produce inconsistent state counts and counterexamples with missing or incorrect states. Results may be unreliable.\n"
+                    + "The checkpoint was created with -seed %1% -fp %2% -workers %3% (fingerprint %4%).\n"
+                    + "This run is using -seed %5% -fp %6% -workers %7% (fingerprint %8%).\n"
+                    + "Changed: %9%.\n"
+                    + "To match the checkpoint, rerun with -seed %1% -fp %2% -workers %3%.\n"
+                    + "Recovery will continue with the current settings at your own risk.");
+            break;
+        case EC.TLC_CHECKPOINT_RECOVER_SETTINGS_UNVERIFIABLE:
+            b.append("Checkpoint settings metadata could not be verified (%1%). Results may be unreliable. States may be skipped and counterexamples may contain missing or incorrect states.\n"
+                    + "The metadata is truncated or malformed, so TLC cannot confirm that -seed, -fp, and -workers match the checkpoint.\n"
+                    + "Recovery will continue with the current settings at your own risk.");
+            break;
+        case EC.TLC_CHECKPOINT_RECOVER_REVISION_MISMATCH:
+            b.append("This checkpoint was created by TLC revision %1%, but this run is TLC revision %2%. "
+                    + "Recovering a checkpoint with a different TLC version is not supported: "
+                    + "states may be skipped and counterexamples may contain missing or incorrect states.\n"
+                    + "Recovery will continue with this TLC version at your own risk.");
+            break;
 
         case EC.TLC_STATS:
             b.append("%1% states generated, %2% distinct states found, %3% states left on queue.");
@@ -1296,6 +1435,28 @@ public class MP
                     + "\nbut TLC can only handle behaviors of length up to 65535 states. The last\n"
                     + "state in the behavior is:\n%1%");
         	break;
+        case EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL_SQUARE_A_SUB_V:
+            b.append("The formula %1% at %2% is an action-level formula (i.e., it contains no temporal operators). "
+            		+ "Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. "
+            		+ "To check that action %1% holds in *every* step of the behavior, define a temporal property "
+            		+ "by applying the \"always\" temporal operator ([]) to the formula at %2% (compare page 90 of "
+            		+ "Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+            break;
+        case EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL_ANGLE_A_SUB_V:
+            b.append("The formula %1% at %2% is an action-level formula (i.e., it contains no temporal operators). "
+            		+ "Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. "
+            		+ "To check that infinitely many %1% steps occur, define a temporal property by applying "
+            		+ "the \"always eventually\" temporal operator combination ([]<>) to the formula at "
+            		+ "%2% (compare page 91 of Specifying Systems at https://lamport.azurewebsites.net/tla/book.html).");
+            break;
+        case EC.TLC_CONFIG_PROPERTY_ACTION_LEVEL:
+            b.append("The formula %1% at %2% is an action-level formula (i.e., it contains no temporal operators). "
+            		+ "Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES. "
+            		+ "To check that action %1% holds in *every* step of the behavior, define a temporal property: "
+            		+ "Let A be the formula at %2%; rewrite A as [][A]_v, where v is a state function (typically "
+            		+ "the tuple of variables) (compare page 90 of Specifying Systems at "
+            		+ "https://lamport.azurewebsites.net/tla/book.html).");
+            break;
         case EC.TLC_CONFIG_PROPERTY_NOT_CORRECTLY_DEFINED:
             b.append("The property %1% is not correctly defined.");
             break;
@@ -1374,6 +1535,10 @@ public class MP
         case EC.CFG_EXPECTED_SYMBOL:
             b.append(CONFIG_FILE_ERROR);
             b.append("It was expecting %2%, but did not find it.");
+            break;
+
+        case EC.CFG_LEXICAL_ERROR:
+            b.append("TLC found an error in the configuration file:\n%1%");
             break;
         case EC.CFG_ERROR_READING_FILE:
             b.append("TLC encountered the following error when trying to read the configuration file %1%:\n%2%");
@@ -1750,7 +1915,7 @@ public class MP
      */
     public static void printWarning(int errorCode, String... parameters)
     {
-    	if (Boolean.getBoolean(MP.class.getName() + ".warning2error")) {
+    	if (Boolean.getBoolean(MP.class.getName() + ".warning2error") || isTlcMessageAsError(errorCode)) {
     		Assert.fail(errorCode, parameters);
     	}
     	recorder.record(errorCode, (Object[]) parameters);
@@ -1779,7 +1944,7 @@ public class MP
      */
     public static void printWarning(int errorCode, String parameters, Throwable e)
     {
-    	if (Boolean.getBoolean(MP.class.getName() + ".warning2error")) {
+    	if (Boolean.getBoolean(MP.class.getName() + ".warning2error") || isTlcMessageAsError(errorCode)) {
     		Assert.fail(errorCode, e);
     	}
     	recorder.record(errorCode, parameters, e);
@@ -1865,10 +2030,10 @@ public class MP
 			// multiple executions.
     		return "NOW";
     	}
-		return SDF.format(new Date());
+		return SDF.format(Instant.now());
 	}
 
 	public static String format(final long l) {
-		return df.format(l);
+		return DF.get().format(l);
 	}
 }

@@ -38,7 +38,6 @@ import tlc2.TLCGlobals;
 import tlc2.debug.IDebugTarget;
 import tlc2.debug.IDebugTarget.AbortEvalException;
 import tlc2.debug.IDebugTarget.ResetEvalException;
-import tlc2.debug.IDebugTarget.StepDirection;
 import tlc2.debug.TLCDebugger;
 import tlc2.tool.Action;
 import tlc2.tool.EvalControl;
@@ -53,23 +52,12 @@ import tlc2.tool.TLCStateFun;
 import tlc2.tool.TLCStateMutExt;
 import tlc2.tool.coverage.CostModel;
 import tlc2.util.Context;
-import tlc2.util.SetOfStates;
 import tlc2.value.IValue;
 import tlc2.value.impl.Value;
 import util.Assert.TLCRuntimeException;
 
 @SuppressWarnings("serial")
 public class DebugTool extends Tool {
-	
-	private static volatile boolean forceViolation = false;
-	
-	public static boolean forceViolation() {
-		return forceViolation;
-	}
-	
-	public static void setForceViolation() {
-		forceViolation = true;
-	}
 	
 	private static final Set<Integer> KINDS = new HashSet<>(
 			Arrays.asList(ASTConstants.NumeralKind, ASTConstants.DecimalKind, ASTConstants.StringKind));
@@ -391,6 +379,39 @@ public class DebugTool extends Tool {
 	}
 
 	@Override
+	public final void getInitStates(IStateFunctor functor) {
+		if (mode == EvalMode.Debugger) {
+			fastTool.getInitStates(functor);
+			return;
+		}
+		try {
+			target.pushInitStatesFrame(this, functor);
+			super.getInitStates(functor);
+		} finally {
+			target.popInitStatesFrame(this, functor);
+		}
+	}
+
+	@Override
+	public final boolean getNextStates(final INextStateFunctor functor, final TLCState state) {
+		if (mode == EvalMode.Debugger) {
+			for (int i = 0; i < actions.length; i++) {
+				fastTool.getNextStates(functor, state, actions[i]);
+			}
+			return false;
+		}
+		try {
+			target.pushNextStatesFrame(this, functor, state);
+			for (int i = 0; i < actions.length; i++) {
+				this.getNextStates(functor, state, actions[i]);
+			}
+		} finally {
+			target.popNextStatesFrame(this, functor, state);
+		}
+		return false;
+	}
+
+	@Override
 	protected final TLCState getNextStates(final Action action, final SemanticNode expr, final ActionItemList acts,
 			final Context c, final TLCState s0, final TLCState s1, final INextStateFunctor nss, final CostModel cm) {
 		if (mode == EvalMode.Debugger) {
@@ -533,34 +554,7 @@ public class DebugTool extends Tool {
 		}
 		mode = EvalMode.Action;
 		try {
-			if (functor instanceof WrapperNextStateFunctor) {
-				return super.getNextStates(functor, state, action);
-			} else {
-				final WrapperNextStateFunctor wf = new WrapperNextStateFunctor(functor, target);
-				if (action.isDeclared()) {
-					// Breakpoints for the INextStateFunctor frames are in-line breakpoints on
-					// the action declaration. If an action is undeclared, it is impossible to set
-					// the breakpoint.
-					try {
-						final StepDirection d = target.pushFrame(this, action.getOpDef(), action.con, state, action, wf);
-						if (d == StepDirection.Out && !state.isInitial()) {
-							functor.setElement(state.getPredecessor());
-							return false;
-						} else if (d == StepDirection.Over) {
-							// Nothing to be done for the current state when stepping over.
-							return false;
-						}
-						// SD.In, SD.Continue, and stepping out of an initial state are all equivalent
-						// *at the start* of evaluating the next-state relation.
-						super.getNextStates(wf, state, action);
-					} finally {
-						target.popFrame(this, action.getOpDef(), action.con, state, action, wf);
-					}
-				} else {
-					this.getNextStates(wf, state, action);
-				}
-				return false;
-			}
+			return super.getNextStates(functor, state, action);
 		} catch (final ResetEvalException ree) {
 			// This catch block is the safeguard that a ResetEvalException is never
 			// populated up the call stack beyond this top-most call to getNextState(..);
@@ -605,70 +599,6 @@ public class DebugTool extends Tool {
 		}
 	}
 
-	private static class WrapperNextStateFunctor implements INextStateFunctor {
-		protected final INextStateFunctor functor;
-		protected final IDebugTarget target;
-
-		WrapperNextStateFunctor(INextStateFunctor functor, IDebugTarget target) {
-			this.functor = functor;
-			this.target = target;
-		}
-
-		@Override
-		public Object addElement(TLCState predecessor, Action a, TLCState state) {
-			try {
-				final StepDirection dt = target.pushFrame(predecessor, a, state);
-				if (dt == StepDirection.Out) {
-					if (predecessor.isInitial()) {
-						// Stepping out into a predecessor is effectively a no-op. It would have been
-						// better to disable the step out button in the UI, but it doesn't seem
-						// possible.
-						functor.setElement(predecessor);
-						throw new AbortEvalException();
-					}
-					assert predecessor.getPredecessor() != null;
-					functor.setElement(predecessor.getPredecessor());
-					throw new AbortEvalException();
-				} else if (dt == StepDirection.In) {
-					// First, do the usual checks on the *new* state, and then make it the only
-					// successor state to explore further.
-					functor.addElement(predecessor, a, state);
-					functor.setElement(state);
-					throw new AbortEvalException();
-				} else if (dt == StepDirection.Over) {
-					// Nothing to be done...
-					return functor;
-				} else {
-					assert dt == StepDirection.Continue;
-					return functor.addElement(predecessor, a, state);
-				}
-			} finally {
-				target.popFrame(predecessor, state);
-			}
-		}
-
-		@Override
-		public boolean hasStates() {
-			return functor.hasStates();
-		}
-
-		@Override
-		public SetOfStates getStates() {
-			return functor.getStates();
-		}
-
-		@Override
-		public TLCState addUnsatisfiedState(TLCState curState, Action action, TLCState succState, SemanticNode pred,
-				Context c) {
-			return this.functor.addUnsatisfiedState(curState, action, succState, pred, c);
-		}
-
-		@Override
-		public TLCState addUnsatisfiedState(TLCState state, SemanticNode pred, Context c) {
-			return this.functor.addUnsatisfiedState(state, pred, c);
-		}
-	}
-
 	@Override
 	public final <T> T eval(final Supplier<T> supplier) {
 		// Evaluate supplier in the context of the debugger. In other words, the
@@ -694,6 +624,11 @@ public class DebugTool extends Tool {
 		final EvalMode old = this.mode;
 		this.mode = EvalMode.Debugger;
 		return old;
+	}
+
+	@Override
+	public boolean isDebugger() {
+		return true;
 	}
 
 	@Override

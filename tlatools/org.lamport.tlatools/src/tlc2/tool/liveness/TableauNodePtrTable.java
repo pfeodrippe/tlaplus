@@ -111,10 +111,11 @@ public class TableauNodePtrTable {
 	static final long UNDONE = 0xFFFFFFFE00000000L;
 	static final long DONE = 0xFFFFFFFD00000000L;
 	
-	private int count;
-	private int length;
-	private int thresh;
-	private int[][] nodes;
+	//@ public model \datagroup content;
+	private /*@ spec_public */ int count; //@ in content;
+	private /*@ spec_public */ int length; //@ in content;
+	private /*@ spec_public */ int thresh; //@ in content;
+	private /*@ spec_public */ int[][] nodes; //@ in content; maps nodes[*] \into content;
 
 	public TableauNodePtrTable(int size) {
 		this.count = 0;
@@ -218,13 +219,18 @@ public class TableauNodePtrTable {
 	/**
 	 * Return k's location if the table contains <k, tidx>. Otherwise, return
 	 * -1.
+	 *
+	 * This method must not resize or rehash the table because
+	 * LiveWorker.checkComponent relies on stable bucket
+	 * locations throughout the SCC acceptance scan.
 	 */
 	public final int getLoc(long k, int tidx) {
 		assert tidx >= -1;
-		if (count >= thresh) {
-			this.grow();
+		if (this.length == 0) {
+			return -1;
 		}
 		int loc = ((int) k & 0x7FFFFFFF) % this.length;
+		final int start = loc;
 		while (true) {
 			int[] node = this.nodes[loc];
 			if (node == null) {
@@ -237,6 +243,11 @@ public class TableauNodePtrTable {
 				return loc;
 			}
 			loc = (loc + 1) % this.length;
+			// A full table has no empty bucket. If the key is absent,
+			// stop after probing every bucket once.
+			if (loc == start) {
+				return -1;
+			}
 		}
 	}
 
@@ -321,6 +332,7 @@ public class TableauNodePtrTable {
 		}
 	}
 
+	//@ assignable content;
 	private final void put(int[] node) {
 		long k = getKey(node);
 		int loc = ((int) k & 0x7FFFFFFF) % this.length;
@@ -355,11 +367,14 @@ public class TableauNodePtrTable {
 	}
 
 	/* Double the table when the table is full by the threshhold. */
+	//@ requires 0 <= length;
 	private final void grow() {
-		this.length = 2 * this.length + 1;
+		this.length = (int) Math.min(2L * this.length + 1, Integer.MAX_VALUE);
 		this.thresh = (int) (this.length * 0.75);
 		int[][] oldNodes = this.nodes;
 		this.nodes = new int[this.length][];
+		//@ maintaining 0 <= i;
+		//@ loop_writes i, content;
 		for (int i = 0; i < oldNodes.length; i++) {
 			int[] node = oldNodes[i];
 			if (node != null) {

@@ -64,7 +64,7 @@ import util.WrongInvocationException;
 @RunWith(Parameterized.class)
 public class SemanticErrorCorpusTests {
 
-  private static class SemanticErrorTestCase {
+  public static class SemanticErrorTestCase {
 
     /**
      * A regex pattern to match & extract an error code from a filename.
@@ -150,6 +150,9 @@ public class SemanticErrorCorpusTests {
     SANY.frontEndInitialize();
     try {
       SANY.frontEndParse(spec, out);
+      if (spec.parseErrors.getNumMessages() > 0) {
+        return spec.parseErrors;
+      }
     } catch (ParseException e) {
       Assert.assertNotEquals(e.toString() + out.toString(), 0, spec.parseErrors.getNumMessages());
       return spec.parseErrors;

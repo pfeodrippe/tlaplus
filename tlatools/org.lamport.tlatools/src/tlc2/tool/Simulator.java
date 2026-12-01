@@ -19,6 +19,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TimerTask;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -127,7 +128,11 @@ public class Simulator {
 			}
 			
 			final ITool t = i == 0 ? tool : tool.noDebug();
-			if (Boolean.getBoolean(Simulator.class.getName() + ".rl")) {
+			if (tool.isDebugger()) {
+				this.workers.add(new ExplorationWorker(i, t, this.workerResultQueue, this.rng.nextLong(),
+						this.traceDepth, this.traceNum, this.traceActions, this.checkDeadlock, this.traceFile,
+						liveCheck, this.numOfGenStates, this.numOfGenTraces, this.welfordM2AndMean));
+			} else if (Boolean.getBoolean(Simulator.class.getName() + ".rl")) {
 				this.workers.add(new RLSimulationWorker(i, t, this.workerResultQueue, this.rng.nextLong(),
 						this.traceDepth, this.traceNum, this.traceActions, this.checkDeadlock, this.traceFile,
 						liveCheck, this.numOfGenStates, this.numOfGenTraces, this.welfordM2AndMean));
@@ -317,6 +322,14 @@ public class Simulator {
 		final ProgressReport report = new ProgressReport();
 		report.start();
 
+		// Wait for the progress report thread to enter its synchronized
+		// block. Because the thread holds the monitor when it signals
+		// the latch, it is guaranteed to reach wait() (releasing the
+		// monitor) before the main thread can acquire the monitor to
+		// call notify(). This prevents a lost notification when the
+		// simulation completes before the progress thread is scheduled.
+		report.ready.await();
+
 		//
 		// Start simulating.
 		//
@@ -326,13 +339,23 @@ public class Simulator {
 		int errorCode = result.isError() ? result.error().errorCode : EC.NO_ERROR;
 		
 		// see tlc2.tool.Worker.doPostCheckAssumption()
+		final int pcErrorCode;
 		if (result.isError() && result.error().hasTrace()) {
-			errorCode = Math.max(this.tool.checkPostConditionWithCounterExample(result.error().getCounterExample()), errorCode);
+			pcErrorCode = this.tool.checkPostConditionWithCounterExample(result.error().getCounterExample());
 		} else {
-			errorCode = Math.max(this.tool.checkPostCondition(), errorCode);
+			pcErrorCode = this.tool.checkPostCondition();
+		}
+		// Compare by exit status severity rather than raw EC code, because EC
+		// codes are not ordered by severity (e.g. TLC_POSTCONDITION_FALSE >
+		// TLC_TEMPORAL_PROPERTY_VIOLATED numerically, but liveness violations
+		// are more severe than postcondition failures).
+		if (EC.ExitStatus.errorConstantToExitStatus(pcErrorCode) > EC.ExitStatus.errorConstantToExitStatus(errorCode)) {
+			errorCode = pcErrorCode;
 		}
 
-		// Do a final progress report.
+		// Waking the progress thread serves double duty: it breaks
+		// out of the while loop (isRunning is now false) *and* triggers
+		// one final progress report before the thread exits.
 		report.isRunning = false;
 		synchronized (report) {
 			report.notify();
@@ -460,6 +483,7 @@ public class Simulator {
 			// -> last to print the action's name as part of the error trace. This is
 			// especially useful for Error-Trace Explorer in the Toolbox.
 			TLCState lastState = null;
+			TLCStateInfo lastPrinted = null;
 			TLCStateInfo sinfo;
 			int omitted = 0;
 			for (int i = 0; i < stateTrace.size(); i++) {
@@ -476,9 +500,11 @@ public class Simulator {
 					sinfo = new TLCStateInfo(curState);
 				} else {
 					sinfo = new TLCStateInfo(curState);
-					StatePrinter.printInvariantViolationStateTraceState(tool.evalAlias(sinfo, sucState), lastState,
+					final TLCStateInfo printed = tool.evalAlias(sinfo, sucState);
+					StatePrinter.printInvariantViolationStateTraceState(printed, lastState,
 							curState.getLevel(), i + 1 == stateTrace.size());
 					lastState = curState;
+					lastPrinted = printed;
 					continue;
 				}
 				
@@ -502,7 +528,11 @@ public class Simulator {
 				} else {
 					// print the state's actual level and not a monotonically increasing state
 					// number => Numbering will have gaps with difftrace.
-					StatePrinter.printInvariantViolationStateTraceState(tool.evalAlias(sinfo, sucState), lastState, curState.getLevel(), i + 1 == stateTrace.size());
+					final TLCStateInfo printed = tool.evalAlias(sinfo, sucState);
+					StatePrinter.printInvariantViolationStateTraceState(printed,
+							StatePrinter.getPreviousState(printed, lastPrinted), curState.getLevel(),
+							i + 1 == stateTrace.size());
+					lastPrinted = printed;
 				}
 				lastState = curState;
 			}
@@ -522,16 +552,36 @@ public class Simulator {
 		return null;
 	}
 
+	public IValue getLocalNamedValue(UniqueString name) {
+		for (SimulationWorker w : workers) {
+			return w.getNamedRegister(name);
+		}
+		return null;
+	}
+
 	public void setAllValues(int idx, IValue val) {
 		for (SimulationWorker w : workers) {
 			w.setLocalValue(idx, val);
 		}
 	}
 
+	public void setAllNamedValues(UniqueString name, IValue val) {
+		for (SimulationWorker w : workers) {
+			w.setNamedRegister(name, val);
+		}
+	}
+
+	public List<IValue> getAllNamedValues(final UniqueString name) {
+		return workers.stream().map(w -> w.getNamedRegister(name)).collect(Collectors.toList());
+	}
+
 	public List<IValue> getAllValues(int idx) {
 		return workers.stream().map(w -> w.getLocalValue(idx)).collect(Collectors.toList());
 	}
 	
+	// TODO: Only iterates indices from workers[0].localValues; indices written
+	// exclusively by other workers are silently omitted. Iterate up to the max
+	// localValues length across all workers.
 	public final Value getAllValues() {
 		final IValue[] localValues = workers.get(0).getLocalValues();
 		
@@ -547,6 +597,23 @@ public class Simulator {
 				m.put(IntValue.gen(i), new TupleValue(vals));
 			}
 		}
+
+		return new FcnRcdValue(m);
+	}
+
+	// TODO: Only iterates keys from workers[0].namedRegisters; keys written
+	// exclusively by other workers are silently omitted. Iterate the union of
+	// key sets across all workers.
+	public final Value getAllNamedRegisterValues() {
+		final Map<Value, Value> m = new HashMap<>();
+		for (UniqueString key : workers.get(0).getNamedRegisters().keySet()) {
+			final Value[] vals = new Value[workers.size()];
+			for (int j = 0; j < vals.length; j++) {
+				vals[j] = (Value) workers.get(j).getNamedRegister(key);
+			}
+			m.put(new StringValue(key), new TupleValue(vals));
+		}
+
 		return new FcnRcdValue(m);
 	}
 
@@ -597,12 +664,15 @@ public class Simulator {
 
 		volatile boolean isRunning = true;
 
+		final CountDownLatch ready = new CountDownLatch(1);
+
 		public void run() {
-			final ExprNode periodic = tool.getSpecProcessor().getPeriodic();
-			int count = TLCGlobals.coverageInterval / TLCGlobals.progressInterval;
 			try {
+				final ExprNode periodic = tool.getSpecProcessor().getPeriodic();
+				int count = TLCGlobals.coverageInterval / TLCGlobals.progressInterval;
 				while (isRunning) {
 					synchronized (this) {
+						ready.countDown();
 						this.wait(TLCGlobals.progressInterval);
 					}
 					final long genTrace = numOfGenTraces.longValue();
@@ -632,6 +702,11 @@ public class Simulator {
 			} catch (Exception e) {
 				// SZ Jul 10, 2009: changed from error to bug
 				MP.printTLCBug(EC.TLC_REPORTER_DIED, null);
+			} finally {
+				// If getSpecProcessor or any earlier step throws an exception,
+				// always tear down the latch to avoid blocking the main thread.
+				// This is a no-op if the latch was already torn down in the normal path.
+				ready.countDown();
 			}
 		}
 
@@ -644,12 +719,74 @@ public class Simulator {
 			writeActionFlowGraphFull();
 		}
 	}
-	
-	private void writeActionFlowGraphFull() throws IOException {		
+
+	private static final class ActionFlowGraphSnapshot {
+		private final Action[] actions;
+		private final long[][] actionStats;
+
+		private ActionFlowGraphSnapshot(final Action[] actions, final long[][] actionStats) {
+			this.actions = actions;
+			this.actionStats = actionStats;
+		}
+	}
+
+	private enum ActionContexts { KEEP, REDUCE }
+
+	private ActionFlowGraphSnapshot getActionFlowGraphSnapshot(final ActionContexts contexts) {
 		// The number of actions is expected to be low (dozens commons and hundreds are
 		// rare). This is why the code below isn't optimized for performance.
-		final Vect<Action> initAndNext = tool.getSpecActions();
-		final int len = initAndNext.size();
+		final Vect<Action> specActions = tool.getSpecActions();
+		final int len = specActions.size();
+		final Action[] actions = new Action[len];
+		for (int i = 0; i < len; i++) {
+			actions[i] = specActions.elementAt(i);
+		}
+
+		// Element-wise sum the statistics from all workers.
+		final long[][] aggregateActionStats = new long[len][len];
+		for (SimulationWorker sw : this.workers) {
+			final long[][] workerStats = sw.statistics.actionStats;
+			for (int i = 0; i < len; i++) {
+				for (int j = 0; j < len; j++) {
+					aggregateActionStats[i][j] += workerStats[i][j];
+				}
+			}
+		}
+
+		if (contexts == ActionContexts.KEEP) {
+			return new ActionFlowGraphSnapshot(actions, aggregateActionStats);
+		}
+
+		// Reduce contexts of the same action definition to one vertex.
+		final List<Action> reducedActions = new ArrayList<>();
+		final Map<Location, Integer> actionToId = new HashMap<>();
+		final int[] actionsToDistinctActions = new int[len];
+		for (Action action : actions) {
+			Integer id = actionToId.get(action.getDefinition());
+			if (id == null) {
+				id = reducedActions.size();
+				actionToId.put(action.getDefinition(), id);
+				reducedActions.add(action);
+			}
+			actionsToDistinctActions[action.getId()] = id;
+		}
+
+		final long[][] reducedActionStats = new long[reducedActions.size()][reducedActions.size()];
+		for (int i = 0; i < len; i++) {
+			final int originActionId = actionsToDistinctActions[i];
+			for (int j = 0; j < len; j++) {
+				final int nextActionId = actionsToDistinctActions[j];
+				reducedActionStats[originActionId][nextActionId] += aggregateActionStats[i][j];
+			}
+		}
+
+		return new ActionFlowGraphSnapshot(reducedActions.toArray(new Action[reducedActions.size()]),
+				reducedActionStats);
+	}
+	
+	private void writeActionFlowGraphFull() throws IOException {		
+		final ActionFlowGraphSnapshot snapshot = getActionFlowGraphSnapshot(ActionContexts.KEEP);
+		final int len = snapshot.actions.length;
 		
 		// Clusters of actions that have the same context:
 		// CONSTANT Proc
@@ -658,7 +795,7 @@ public class Simulator {
 		// Next == \E p \in Proc : A(p)
 		final Map<String, Set<Integer>> clusters = new HashMap<>();
 		for (int i = 0; i < len; i++) {
-			final String con = initAndNext.elementAt(i).con.toString();
+			final String con = snapshot.actions[i].con.toString();
 			if (!clusters.containsKey(con)) {
 				clusters.put(con, new HashSet<>());	
 			}
@@ -675,42 +812,25 @@ public class Simulator {
 			
 			final Set<Integer> ids = cluster.getValue();
 			for (Integer id : ids) {
-				dotActionWriter.write(initAndNext.elementAt(id), id);
+				dotActionWriter.write(snapshot.actions[id], id);
 			}
 			dotActionWriter.writeSubGraphEnd();
 		}					
-		
-		// Element-wise sum the statistics from all workers.
-		long[][] aggregateActionStats = new long[len][len];
-		final List<SimulationWorker> workers = Simulator.this.workers;
-		for (SimulationWorker sw : workers) {
-			final long[][] s = sw.statistics.actionStats;
-			for (int i = 0; i < len; i++) {
-				for (int j = 0; j < len; j++) {
-					aggregateActionStats[i][j] += s[i][j];
-				}
-			}
-		}
-		
-		// Create a map from id to action name.
-		final Map<Integer, Action> idToActionName = new HashMap<>();
-		for (int i = 0; i < initAndNext.size(); i++) {
-			Action action = initAndNext.elementAt(i);
-			idToActionName.put(action.getId(), action);
-		}
 
 		// Write stats to dot file as edges between the action vertices.
 		for (int i = 0; i < len; i++) {
 			for (int j = 0; j < len; j++) {
-				long l = aggregateActionStats[i][j];
+				long l = snapshot.actionStats[i][j];
 				if (l > 0L) {
 					// LogLog l (to keep the graph readable) and round to two decimal places (to not
-					// write a gazillion decimal places truncated by graphviz anyway).
-					final double loglogWeight = Math.log10(Math.log10(l+1)); // +1 to prevent negative inf.
+					// write a gazillion decimal places truncated by graphviz anyway). The inner +1
+					// prevents negative inf and the outer one keeps the weight positive, because a
+					// weight of zero marks an arc as unseen and a negative penwidth is invalid.
+					final double loglogWeight = Math.log10(Math.log10(l + 1) + 1);
 					dotActionWriter.write(i, j,
 							BigDecimal.valueOf(loglogWeight).setScale(2, RoundingMode.HALF_UP)
 							.doubleValue());
-				} else if (!idToActionName.get(j).isInitPredicate()) {
+				} else if (!snapshot.actions[j].isInitPredicate()) {
 					// Only draw an unseen arc if the sink is not an initial prediate.
 					dotActionWriter.write(i, j);
 				}
@@ -722,72 +842,31 @@ public class Simulator {
 	}
 
 	private void writeActionFlowGraphBasic() throws IOException {
-		// The number of actions is expected to be low (dozens commons and hundreds a
-		// rare). This is why the code below isn't optimized for performance.
-		final Vect<Action> initAndNext = tool.getSpecActions();
-		final int len = initAndNext.size();
-		
-		// Element-wise sum the statistics from all workers.
-		long[][] aggregateActionStats = new long[len][len];
-		final List<SimulationWorker> workers = Simulator.this.workers;
-		for (SimulationWorker sw : workers) {
-			final long[][] s = sw.statistics.actionStats;
-			for (int i = 0; i < len; i++) {
-				for (int j = 0; j < len; j++) {
-					aggregateActionStats[i][j] += s[i][j];
-				}
-			}
-		}
-		
-		// Create mappings from distinct ids to action ids and name.
-		final Map<Integer, Action> idToAction = new HashMap<>();
-		final Map<Location, Integer> actionToId = new HashMap<>();
-		for (int i = 0; i < initAndNext.size(); i++) {
-			final Action action = initAndNext.elementAt(i);
-			
-			if (!actionToId.containsKey(action.getDefinition())) {
-				int id = idToAction.size();
-				idToAction.put(id, action);
-				actionToId.put(action.getDefinition(), id);
-			}
-		}
-		final Map<Integer, Integer> actionsToDistinctActions = new HashMap<>();
-		for (int i = 0; i < initAndNext.size(); i++) {
-			final Action action = initAndNext.elementAt(i);
-			actionsToDistinctActions.put(action.getId(), actionToId.get(action.getDefinition()));
-		}
+		final ActionFlowGraphSnapshot snapshot = getActionFlowGraphSnapshot(ActionContexts.REDUCE);
+		final int len = snapshot.actions.length;
 		
 		// Override previous basic file.
 		final DotActionWriter dotActionWriter = new DotActionWriter(
 				Simulator.this.tool.getRootName() + "_actions.dot", "");
 
 		// Identify actions in the dot file.
-		idToAction.forEach((id, a) -> dotActionWriter.write(a, id));
-		
-		// Having the aggregated action stats, reduce it to account for only
-		// the distinct action names.
-		long[][] reducedAggregateActionStats = new long[idToAction.size()][idToAction.size()];
 		for (int i = 0; i < len; i++) {
-			// Find origin id.
-			final int originActionId = actionsToDistinctActions.get(i);
-			for (int j = 0; j < len; j++) {
-				// Find next id.
-				final int nextActionId = actionsToDistinctActions.get(j);
-				reducedAggregateActionStats[originActionId][nextActionId] += aggregateActionStats[i][j];
-			}
+			dotActionWriter.write(snapshot.actions[i], i);
 		}
 
 		// Write stats to dot file as edges between the action vertices.
-		for (int i = 0; i < idToAction.size(); i++) {
-			for (int j = 0; j < idToAction.size(); j++) {
-				long l = reducedAggregateActionStats[i][j];
+		for (int i = 0; i < len; i++) {
+			for (int j = 0; j < len; j++) {
+				long l = snapshot.actionStats[i][j];
 				if (l > 0L) {
 					// LogLog l (to keep the graph readable) and round to two decimal places (to not
-					// write a gazillion decimal places truncated by graphviz anyway).
-					final double loglogWeight = Math.abs(Math.log10(Math.log10(l + 1))); // +1 to prevent negative inf.
+					// write a gazillion decimal places truncated by graphviz anyway). The inner +1
+					// prevents negative inf and the outer one keeps the weight positive, because a
+					// weight of zero marks an arc as unseen and a negative penwidth is invalid.
+					final double loglogWeight = Math.log10(Math.log10(l + 1) + 1);
 					dotActionWriter.write(i, j,
 							BigDecimal.valueOf(loglogWeight).setScale(2, RoundingMode.HALF_UP).doubleValue());
-				} else if (!idToAction.get(j).isInitPredicate()) {
+				} else if (!snapshot.actions[j].isInitPredicate()) {
 					// Only draw an unseen arc if the sink is not an initial prediate.
 					dotActionWriter.write(i, j);
 				}
@@ -805,6 +884,16 @@ public class Simulator {
 		} else {
 			assert numWorkers == 1 && workers.size() == numWorkers;
 			return workers.get(0).getTrace(s);
+		}
+	}
+	
+	public final StateVec getUncompressedTrace(final TLCState s) {
+		if (Thread.currentThread() instanceof SimulationWorker) {
+			final SimulationWorker w = (SimulationWorker) Thread.currentThread();
+			return w.getUncompressedTrace(s);
+		} else {
+			assert numWorkers == 1 && workers.size() == numWorkers;
+			return workers.get(0).getUncompressedTrace(s);
 		}
 	}
 	
@@ -911,7 +1000,7 @@ public class Simulator {
 		v[6] = IntValue.gen(numWorkers);
 
 		n[7] = TLCGetSet.INSTALL;
-		v[7] = new StringValue(TLCGlobals.getInstallLocation());
+		v[7] = new StringValue(TLCGlobals.Version.installLocation());
 
 		n[8] = TLCGetSet.SCHED;
 		v[8] = new StringValue(getScheduler());

@@ -34,17 +34,19 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.stream.Collectors;
 
-import org.eclipse.lsp4j.debug.EvaluateResponse;
 import org.eclipse.lsp4j.debug.Scope;
 import org.eclipse.lsp4j.debug.Variable;
 
 import tla2sany.semantic.ASTConstants;
+import tla2sany.semantic.ModuleNode;
 import tla2sany.semantic.OpApplNode;
 import tla2sany.semantic.SemanticNode;
 import tla2sany.semantic.SymbolNode;
 import tlc2.TLCGlobals;
+import tlc2.tool.EvalControl;
 import tlc2.tool.EvalException;
 import tlc2.tool.FingerprintException;
+import tlc2.tool.StateVec;
 import tlc2.tool.TLCState;
 import tlc2.tool.TLCStateInfo;
 import tlc2.tool.TLCStateMutExt;
@@ -52,6 +54,7 @@ import tlc2.tool.impl.DebugTool;
 import tlc2.tool.impl.Tool;
 import tlc2.util.Context;
 import tlc2.value.IValue;
+import tlc2.value.impl.CounterExample;
 import tlc2.value.impl.LazyValue;
 import tlc2.value.impl.RecordValue;
 import tlc2.value.impl.StringValue;
@@ -87,7 +90,7 @@ public class TLCStateStackFrame extends TLCStackFrame {
 			return "Evaluation pending... (value has not been determined yet)";
 		}
 	}
-	
+
 	public static final DebuggerValue NOT_EVAL = new DebuggerValue();
 	
 	public static final String SCOPE = "State";
@@ -120,6 +123,94 @@ public class TLCStateStackFrame extends TLCStackFrame {
 	@Override
 	protected TLCState getT() {
 		return state;
+	}
+	
+	List<TLCStackFrame> getTraceAsStackFrames() {
+		return ((DebugTool) tool).eval(() -> {
+			final List<TLCStackFrame> frames = new ArrayList<>();
+			if (TLCGlobals.simulator != null) {
+				final StateVec trace = TLCGlobals.simulator.getUncompressedTrace(getS());
+				TLCState successor = getS(); // Loop at the end of the trace.
+				for (int i = trace.size() - 1; i >= 0; i--) {
+					final TLCState state = trace.elementAt(i);
+					frames.add(new TLCSyntheticStateStackFrame(tool, new TLCStateInfo(state), successor,
+							String.valueOf(trace.size()).length()));
+					successor = state;
+				}
+			} else {
+				final TLCState t = getS();
+
+				if (t.isInitial()) {
+					if (t.allAssigned()) {
+						// Only one state in the trace.
+						frames.add(new TLCSyntheticStateStackFrame(tool, new TLCStateInfo(t), t, 1));
+					}
+					return frames;
+				}
+
+				// B) Build suffix: walk backwards through predecessors from s_f to s_d.
+				// Use ArrayList to allow indexed access for reverse iteration.
+				final List<TLCStateInfo> suffix = new ArrayList<>();
+				if (addT()) {
+					suffix.add(new TLCStateInfo(t));
+				}
+				TLCState last = t;
+				TLCState s = t;
+				while ((s = s.getPredecessor()) != null) {
+					if (s.isInitial()) {
+						// Reached initial state, add it and we're done.
+						suffix.add(new TLCStateInfo(s));
+						// Convert to stack frames in reverse order (newest first).
+						final int traceLength = suffix.size();
+						TLCState successor = getS();
+						for (int i = 0; i < suffix.size(); i++) {
+							final TLCStateInfo ti = suffix.get(i);
+							frames.add(new TLCSyntheticStateStackFrame(tool, ti, successor,
+									String.valueOf(traceLength).length()));
+							successor = ti.state;
+						}
+						return frames;
+					}
+					suffix.add(new TLCStateInfo(s));
+					last = s;
+				}
+
+				// C) Get prefix from disk: from initial state s_i to predecessor of s_d.
+				try {
+					final TLCStateInfo[] prefix = TLCGlobals.mainChecker.getTraceInfo(last);
+
+					// Combine prefix and suffix. Build full trace in chronological order.
+					final List<TLCStateInfo> fullTrace = new ArrayList<>(prefix.length + suffix.size());
+					for (TLCStateInfo ti : prefix) {
+						fullTrace.add(ti);
+					}
+					// suffix is in reverse chronological order (newest first), so reverse it.
+					for (int i = suffix.size() - 1; i >= 0; i--) {
+						fullTrace.add(suffix.get(i));
+					}
+
+					// Convert to stack frames in reverse chronological order (newest first).
+					// Iterate backwards through fullTrace to match the simulator's iteration
+					// pattern.
+					final int traceLength = fullTrace.size();
+					TLCState successor = getS();
+					for (int i = fullTrace.size() - 1; i >= 0; i--) {
+						final TLCStateInfo ti = fullTrace.get(i);
+						frames.add(new TLCSyntheticStateStackFrame(tool, ti, successor,
+								String.valueOf(traceLength).length()));
+						successor = ti.state;
+					}
+				} catch (IOException ignored) {
+					// During state-space exploration, there are several scenarios in which the code
+					// above may fail to construct a trace—for example, when states have not yet
+					// been serialized or when the starting state (T) of the trace has not been
+					// fully determined. In such cases, we choose to display no trace rather than
+					// risk presenting an incorrect or misleading one.
+					frames.clear();
+				}
+			}
+			return frames;
+		});
 	}
 
 	Variable[] getTrace() {
@@ -159,7 +250,7 @@ public class TLCStateStackFrame extends TLCStackFrame {
 						// Filtering allAssigned is expected to remove only the final state from the
 						// trace, which is the state equal to 't'. If other states are also removed, it
 						// indicates an issue, but it is likely preferable to crashing.
-						prefix = TLCGlobals.simulator.getTrace(t).stream().filter(s -> s.allAssigned())
+						prefix = TLCGlobals.simulator.getUncompressedTrace(t).stream().filter(s -> s.allAssigned())
 								.map(s -> new TLCStateInfo(s)).collect(Collectors.toList())
 								.toArray(TLCStateInfo[]::new);
 					} else {
@@ -231,8 +322,11 @@ public class TLCStateStackFrame extends TLCStackFrame {
 	}
 
 	@Override
-	protected Variable getStateAsVariable(final IValue value, String varName) {
-		final Variable variable = getVariable(value, UniqueString.of(varName));
+	protected DebugTLCVariable getStateAsVariable(final IValue value, String varName) {
+		final DebugTLCVariable variable = getVariable(value, UniqueString.of(varName));
+		
+		variable.setVscodeVariableMenuContext("state");
+		
 		// Because we convert the TLCState (getT) to a RecordValue to re-use the
 		// getVariable(..) implementation, the type (shown when hovering over the
 		// variable in the debugger's variable view) would be RecordValue. This would be
@@ -274,24 +368,6 @@ public class TLCStateStackFrame extends TLCStackFrame {
 			return variable;
 		}
 		return super.getVariable(path);
-	}
-	
-	@Override
-	public EvaluateResponse getWatch(final String name) {
-		if (name == null) {
-			return new EvaluateResponse();
-		} 
-
-		final IValue lookup = getT().lookup(name);
-		if (lookup != null) { // null when there is no such variable or the value of the variable has not yet been determined.
-			final Variable variable = getVariable(lookup, name);
-			final EvaluateResponse er = new EvaluateResponse();
-			er.setResult(variable.getValue());
-			er.setVariablesReference(variable.getVariablesReference());
-			return er;
-		}
-		
-		return super.getWatch(name);
 	}
 	
 	protected boolean isPrimeScope(LinkedList<SemanticNode> path) {
@@ -375,5 +451,30 @@ public class TLCStateStackFrame extends TLCStackFrame {
 
 	protected boolean matchesExpression(final TLCSourceBreakpoint bp, boolean fire) {
 		return bp.matchesExpression(tool, getS(), getT(), getContext(), fire);
+	}
+
+	@Override
+	protected IValue evaluate(SemanticNode expr, Context ctxt) throws Exception {
+		return tool.eval(() -> {
+			return tool.noDebug().eval(expr, ctxt, getS(), getS(), EvalControl.Clear);
+		});
+	}
+
+	@Override
+	protected Context getEvaluateContext() {
+		final ModuleNode tlcExt = tool.getModule("TLCExt");
+		if (tlcExt == null) {
+			// TLCExt module is not extended or instantiated anywhere.
+			return this.ctxt;
+		}
+		// Build a CounterExample from the simulator trace if available.
+		final CounterExample ce;
+		if (TLCGlobals.simulator != null) {
+			ce = new CounterExample(TLCGlobals.simulator.getUncompressedTrace(getS()).stream().map(TLCStateInfo::new)
+					.collect(Collectors.toList()));
+		} else {
+			ce = new CounterExample();
+		}
+		return this.ctxt.cons(tlcExt.getOpDef("CounterExample"), ce);
 	}
 }
